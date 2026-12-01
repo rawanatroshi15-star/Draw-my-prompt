@@ -1,27 +1,25 @@
 --[[=========================================================
-  DMP v5.6  |  Draw My Prompt - Image To Canvas
-  What's new vs v5.5:
-   * PRINT DATA: now prints a FULL report (image, grid, strokes, bytes,
-     limits, packer, top colors, sample strokes) to the console (F9) and
-     copies it to the clipboard. It still does NOT draw - use DRAW.
-   * NEW "Quality" button: FAST / GOOD / HD / ULTRA
-       FAST  = 4 levels per channel (old look)
-       GOOD  = 8 levels + smart merge + 2x2 smoothing
-       HD    = 16 levels + smart merge + 2x2 smoothing
-       ULTRA = full color + 3x3 smoothing
-     (higher quality = more colors, smoother edges, no posterized dots).
-     Raise "Detail" (e.g. 90-140) together with HD/ULTRA for a sharp result.
-   * NEW "Area" button: FIT / FULL / STRETCH
-       FIT     = whole image inside the canvas, keeps ratio (not full board)
-       FULL    = fills the ENTIRE board, keeps ratio (crops the edges)
-       STRETCH = fills the ENTIRE board, no crop (image gets stretched)
-   * Detail max raised to 240.  If there are too many strokes for the game's
-     limit, the script first merges similar neighbours, then lowers the grid.
-   * PNG decoder yields while working (no freezing on big images).
-  Everything else (instance capture, Append API, fallbacks, PROBE...) is v5.5.
+  DMP v5.7  |  Draw My Prompt - Image To Canvas
+  v5.7 fixes the "all dots" look:
+   * ROOT CAUSE: every cell was drawn as a small round dot whose real width
+     was only ~65% of the cell (the stroke 'widths' were copied from a short
+     stroke of yours), so white gaps showed between the dots.
+     Now strokes use full width (255), are sized to COVER the whole cell and
+     run edge-to-edge with a small overlap -> solid, gap-free picture.
+   * NEW "Brush" button (x1.0 / x1.25 / x1.5 / x2.0) = thickness vs cell size.
+       still dots/gaps -> raise it,   blurry -> lower it.
+   * NEW "PRINT" button = printer mode: picks the FINEST grid the game
+     allows (auto detail) and prints top to bottom with a % progress.
+   * "DRAW" = same engine, but uses your Detail number.
+   * "DATA" = the old PRINT DATA report (console + clipboard), draws nothing.
+   * Detail: type 0 (or auto / max) = finest grid that fits. Default is 90.
+   * Note: the game stores drawings as strokes and caps them
+     (MaxCommands = 6000), so a real pixel-by-pixel print is impossible;
+     PRINT gets as close as that cap allows.
+  Everything else (Quality, Area, instance capture, Append API...) is v5.6.
 =========================================================]]
 
-local VERSION = "5.6"
+local VERSION = "5.7"
 local MAXDETAIL = 240
 local new = Instance.new
 local Players = game:GetService("Players")
@@ -413,7 +411,7 @@ local function makeStroke(tpl, x1, y, x2, r, g, b, size)
 	-- opacity is intentionally NOT overridden: it keeps the scale the game uses
 
 	x1, x2, y = clampX(x1), clampX(x2), clampY(y)
-	cmd.size = math.max(1, math.floor(size))
+	cmd.size = math.max(1, math.floor(size + 0.5))
 	cmd.length = math.max(1, x2 - x1)
 
 	local unit = false
@@ -442,11 +440,12 @@ local function makeStroke(tpl, x1, y, x2, r, g, b, size)
 	end
 
 	if type(tpl.widths) == "table" then
-		local mw
+		-- v5.7: full width (255) so the brush really is `size` wide (no gaps between cells)
+		local wv = 255
 		for _, w in pairs(tpl.widths) do
-			if type(w) == "number" and (not mw or w > mw) then mw = w end
+			if type(w) == "number" and w > wv then wv = w end
 		end
-		if mw then cmd.widths = { mw, mw } end
+		cmd.widths = { wv, wv }
 	end
 	ours[cmd] = true
 	return cmd
@@ -569,7 +568,7 @@ local function refreshView(obj, tgt, rep)
 end
 
 -- returns ok, report, viaApi
-local function render(cmds, buf, clearFirst)
+local function render(cmds, buf, clearFirst, progress)
 	if not inst then findInstanceGC() end
 	local tgt = target()
 	if not tgt then return false, "no canvas captured (draw ONE stroke, then RE-HOOK)", false end
@@ -596,7 +595,10 @@ local function render(cmds, buf, clearFirst)
 				firstErr = err
 				break
 			end
-			if i % 25 == 0 then task.wait() end
+			if i % 25 == 0 then
+				task.wait()
+				if progress then pcall(progress, i, #cmds) end
+			end
 		end
 		if done == #cmds then
 			okAny, viaApi = true, true
@@ -1083,6 +1085,15 @@ local AREAS = {
 }
 local areaIdx = 1
 
+-- brush thickness relative to the cell size (cover > 1 = strokes overlap, no gaps)
+local BRUSH = {
+	{ name = "x1.0",  cover = 1.0 },
+	{ name = "x1.25", cover = 1.25 },
+	{ name = "x1.5",  cover = 1.5 },
+	{ name = "x2.0",  cover = 2.0 },
+}
+local brushIdx = 2
+
 local function quantLevels(v, levels)
 	if levels and levels > 1 then
 		local step = 255 / (levels - 1)
@@ -1162,7 +1173,10 @@ local function makeRuns(img, grid, cols, rows, Q, tol)
 	local tpl = template()
 	local ox, oy, rw, rh = region(img)
 	local cw, chh = rw / cols, rh / rows
-	local size = math.max(1, chh * Q.over)
+	local cover = BRUSH[brushIdx].cover
+	local size = math.max(2, math.max(cw, chh) * cover)
+	local rad = size / 2
+	local ext = size * 0.18          -- caps reach a bit into the neighbours (no notches)
 	local o = (tol <= 0) and 3 or 0     -- tol 0: compare quantized colors, else raw colors
 	local cmds = {}
 	for gy = 0, rows - 1 do
@@ -1191,8 +1205,15 @@ local function makeRuns(img, grid, cols, rows, Q, tol)
 				local r = quantLevels(s1 / n, Q.levels)
 				local g = quantLevels(s2 / n, Q.levels)
 				local b = quantLevels(s3 / n, Q.levels)
-				cmds[#cmds + 1] = makeStroke(tpl, ox + (first + 0.5) * cw, y,
-					ox + (gx + 0.5) * cw, r, g, b, size)
+				local left = ox + first * cw
+				local right = ox + (gx + 1) * cw
+				local x1 = left - ext + rad
+				local x2 = right + ext - rad
+				if x2 < x1 then
+					local mid = (left + right) / 2
+					x1, x2 = mid, mid
+				end
+				cmds[#cmds + 1] = makeStroke(tpl, x1, y, x2, r, g, b, size)
 				gx = gx + 1
 			end
 		end
@@ -1214,14 +1235,23 @@ end
 --   success      : d, buf, info
 --   pack failed  : d, nil, info, packError
 --   failure      : nil, nil, info|nil, reason
-local function fit(img, detail, skipWhite)
+-- auto (or detail <= 0): start from the finest grid and shrink until it fits the game's caps
+local function fit(img, detail, skipWhite, auto)
 	local Q = QUALITY[qIdx]
 	local maxC, maxB = limits()
-	local cols = math.clamp(math.floor(detail), 8, MAXDETAIL)
+	local cols
+	if auto or detail <= 0 then
+		auto = true
+		cols = math.clamp(math.floor(Q.maxW / Q.res), 8, MAXDETAIL)
+	else
+		cols = math.clamp(math.floor(detail), 8, MAXDETAIL)
+	end
 	local tol = Q.tol
+	local tolCap = auto and (Q.tol + 8) or 36
+	local tolStep = auto and 8 or 12
 	local last, reason
 	local grid, gridCols
-	for _ = 1, 12 do
+	for _ = 1, 14 do
 		local rows = rowsFor(img, cols)
 		if gridCols ~= cols then
 			grid = sampleGrid(img, cols, rows, skipWhite, Q)
@@ -1229,7 +1259,9 @@ local function fit(img, detail, skipWhite)
 		end
 		local cmds = makeRuns(img, grid, cols, rows, Q, tol)
 		if #cmds == 0 then return nil, nil, nil, "nothing to draw" end
-		last = { cols = cols, rows = rows, cmds = #cmds, tol = tol, quality = Q.name, area = AREAS[areaIdx].name }
+		last = { cols = cols, rows = rows, cmds = #cmds, tol = tol, quality = Q.name,
+			area = AREAS[areaIdx].name, auto = auto }
+		local shrink = 0.85
 		if #cmds <= maxC then
 			local d = newDrawing(cmds)
 			local buf, perr = tryPack(d)
@@ -1242,9 +1274,15 @@ local function fit(img, detail, skipWhite)
 			end
 		else
 			reason = "over cmds"
+			-- strokes grow ~ with cols^2: jump close to the right size
+			shrink = math.clamp(math.sqrt(maxC / #cmds) * 0.97, 0.6, 0.92)
 		end
-		-- too many strokes: merge similar neighbours harder first, then lower the grid
-		if tol < 48 then tol = tol + 12 else cols = math.max(8, math.floor(cols * 0.82)) end
+		-- too many strokes: merge similar neighbours a bit harder first, then lower the grid
+		if tol < tolCap then
+			tol = math.min(tolCap, tol + tolStep)
+		else
+			cols = math.max(8, math.floor(cols * shrink))
+		end
 	end
 	return nil, nil, last, reason
 end
@@ -1343,7 +1381,7 @@ detailBox.Size = UDim2.fromOffset(46, 26)
 detailBox.Position = UDim2.new(0, 10, 0, 74)
 detailBox.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
 detailBox.BorderSizePixel = 0
-detailBox.Text = "44"
+detailBox.Text = "90"
 detailBox.TextColor3 = Color3.fromRGB(235, 235, 245)
 detailBox.Font = Enum.Font.GothamBold
 detailBox.TextSize = 12
@@ -1407,12 +1445,17 @@ local function mkBtn(text, x, w, y, col)
 	b.TextColor3 = Color3.fromRGB(240, 240, 250)
 	b.Font = Enum.Font.GothamBold
 	b.TextSize = 11
+	b.TextScaled = true
+	local tc = new("UITextSizeConstraint")
+	tc.MaxTextSize = 11
+	tc.MinTextSize = 7
+	tc.Parent = b
 	b.Parent = main
 	new("UICorner", b).CornerRadius = UDim.new(0, 6)
 	return b
 end
 
--- NEW row: Quality + Area
+-- Row: Quality + Area + Brush
 local QCOL = {
 	Color3.fromRGB(70, 80, 100),
 	Color3.fromRGB(46, 125, 90),
@@ -1424,8 +1467,15 @@ local ACOL = {
 	Color3.fromRGB(150, 80, 60),
 	Color3.fromRGB(150, 60, 110),
 }
-local qBtn = mkBtn("", 0, 0.5, 106, QCOL[qIdx])
-local aBtn = mkBtn("", 0.5, 0.5, 106, ACOL[areaIdx])
+local BCOL = {
+	Color3.fromRGB(80, 80, 95),
+	Color3.fromRGB(60, 110, 140),
+	Color3.fromRGB(70, 130, 130),
+	Color3.fromRGB(150, 110, 60),
+}
+local qBtn = mkBtn("", 0, 0.36, 106, QCOL[qIdx])
+local aBtn = mkBtn("", 0.36, 0.34, 106, ACOL[areaIdx])
+local bBtn = mkBtn("", 0.70, 0.30, 106, BCOL[brushIdx])
 local function paintQ()
 	qBtn.Text = "Quality: " .. QUALITY[qIdx].name
 	qBtn.BackgroundColor3 = QCOL[qIdx]
@@ -1434,22 +1484,28 @@ local function paintA()
 	aBtn.Text = "Area: " .. AREAS[areaIdx].name
 	aBtn.BackgroundColor3 = ACOL[areaIdx]
 end
+local function paintB()
+	bBtn.Text = "Brush: " .. BRUSH[brushIdx].name
+	bBtn.BackgroundColor3 = BCOL[brushIdx]
+end
 paintQ()
 paintA()
+paintB()
 
-local printBtn = mkBtn("PRINT DATA", 0, 0.34, 142, Color3.fromRGB(58, 84, 128))
-local dumpBtn  = mkBtn("DUMP",       0.34, 0.3, 142, Color3.fromRGB(90, 90, 60))
-local drawBtn  = mkBtn("DRAW",       0.64, 0.36, 142, Color3.fromRGB(40, 130, 76))
-local testBtn  = mkBtn("TEST DOT",   0, 0.34, 176, Color3.fromRGB(84, 70, 120))
-local refBtn   = mkBtn("RE-HOOK",    0.34, 0.33, 176, Color3.fromRGB(60, 70, 95))
-local probeBtn = mkBtn("PROBE",      0.67, 0.33, 176, Color3.fromRGB(110, 70, 70))
+local printBtn = mkBtn("PRINT",      0, 0.34, 142, Color3.fromRGB(165, 95, 40))
+local drawBtn  = mkBtn("DRAW",       0.34, 0.33, 142, Color3.fromRGB(40, 130, 76))
+local dataBtn  = mkBtn("DATA",       0.67, 0.33, 142, Color3.fromRGB(58, 84, 128))
+local dumpBtn  = mkBtn("DUMP",       0, 0.25, 176, Color3.fromRGB(90, 90, 60))
+local testBtn  = mkBtn("TEST DOT",   0.25, 0.25, 176, Color3.fromRGB(84, 70, 120))
+local refBtn   = mkBtn("RE-HOOK",    0.5, 0.25, 176, Color3.fromRGB(60, 70, 95))
+local probeBtn = mkBtn("PROBE",      0.75, 0.25, 176, Color3.fromRGB(110, 70, 70))
 
 logLbl = new("TextLabel")
 logLbl.Size = UDim2.new(1, -20, 0, 108)
 logLbl.Position = UDim2.new(0, 10, 0, 214)
 logLbl.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
 logLbl.BorderSizePixel = 0
-logLbl.Text = "Ready. 1) draw ONE stroke in the game  2) RE-HOOK  3) paste URL  4) pick Quality/Area  5) DRAW"
+logLbl.Text = "Ready. 1) draw ONE stroke in the game  2) RE-HOOK  3) paste URL  4) PRINT (finest) or DRAW (your Detail)"
 logLbl.TextColor3 = Color3.fromRGB(160, 200, 255)
 logLbl.Font = Enum.Font.Code
 logLbl.TextSize = 10
@@ -1475,23 +1531,37 @@ aBtn.MouseButton1Click:Connect(function()
 	log("Area " .. AREAS[areaIdx].name .. ": " .. AREAS[areaIdx].note)
 end)
 
+bBtn.MouseButton1Click:Connect(function()
+	brushIdx = brushIdx % #BRUSH + 1
+	paintB()
+	log("Brush " .. BRUSH[brushIdx].name .. " = stroke thickness vs cell size. Still dots/gaps -> raise it. Blurry -> lower it.")
+end)
+
 --=========================================================
 -- 9) ACTIONS
 --=========================================================
 local cache = { key = nil, img = nil }
 
+-- 0 = AUTO (finest grid that fits the game's caps)
 local function getDetail()
-	return math.clamp(math.floor(tonumber(detailBox.Text) or 44), 8, MAXDETAIL)
+	local t = tostring(detailBox.Text or ""):lower():gsub("%s", "")
+	if t == "auto" or t == "max" or t == "0" then return 0 end
+	return math.clamp(math.floor(tonumber(t) or 90), 8, MAXDETAIL)
 end
 
-local function getImage()
+local function getImage(detail)
 	local text = (urlBox.Text or ""):gsub("%s", "")
 	if #text < 2 then log("Paste a URL first.") return nil end
 	if not text:match("^https?://") then log("Not a valid URL (must start with http).") return nil end
 
-	local detail = getDetail()
+	detail = detail or getDetail()
 	local Q = QUALITY[qIdx]
-	local w0 = math.clamp(math.floor(detail * Q.res), 64, Q.maxW)
+	local w0
+	if detail <= 0 then
+		w0 = Q.maxW
+	else
+		w0 = math.clamp(math.floor(detail * Q.res), 64, Q.maxW)
+	end
 	local fitName = (areaIdx == 2) and "cover" or "inside"
 	local key = text .. "|" .. w0 .. "|" .. fitName
 	if cache.img and cache.key == key then return cache.img end
@@ -1641,15 +1711,15 @@ probeBtn.MouseButton1Click:Connect(function()
 end)
 
 --=========================================================
--- PRINT DATA (v5.6): full report -> console + clipboard. Does NOT draw.
+-- DATA: full report -> console + clipboard. Does NOT draw.
 --=========================================================
-printBtn.MouseButton1Click:Connect(function()
+dataBtn.MouseButton1Click:Connect(function()
 	spawnSafe(function()
-		local img = getImage()
-		if not img then return end
 		local detail = getDetail()
+		local img = getImage(detail)
+		if not img then return end
 		log("Building data...")
-		local d, buf, info, reason = fit(img, detail, skipWhite)
+		local d, buf, info, reason = fit(img, detail, skipWhite, detail <= 0)
 		if not info then
 			log("Fail: " .. tostring(reason) .. " (try Skip white: OFF)")
 			return
@@ -1662,8 +1732,8 @@ printBtn.MouseButton1Click:Connect(function()
 		add(("=== DMP v%s DATA REPORT (not drawn) ==="):format(VERSION))
 		add(("image: %dx%d%s | canvas: %dx%d"):format(img.w, img.h, img.partial and " (PARTIAL)" or "",
 			CANVAS.w, CANVAS.h))
-		add(("quality: %s | area: %s | detail: %d | skip white: %s"):format(info.quality, info.area,
-			detail, tostring(skipWhite)))
+		add(("quality: %s | area: %s | brush: %s | detail: %s | skip white: %s"):format(info.quality,
+			info.area, BRUSH[brushIdx].name, detail <= 0 and "AUTO" or tostring(detail), tostring(skipWhite)))
 		add(("grid: %dx%d | merge tolerance used: %d"):format(info.cols, info.rows, info.tol))
 		add(("strokes: %d (game limit %s)"):format(info.cmds, tostring(mc)))
 		if buf then
@@ -1687,7 +1757,7 @@ printBtn.MouseButton1Click:Connect(function()
 				if not pal[key] then pal[key] = 0; order[#order + 1] = key end
 				pal[key] = pal[key] + 1
 			end
-			table.sort(order, function(a, b) return pal[a] > pal[b] end)
+			table.sort(order, function(x, y) return pal[x] > pal[y] end)
 			add(("distinct colors: %d | top colors:"):format(#order))
 			for i = 1, math.min(10, #order) do
 				add(("  %s  x%d"):format(order[i], pal[order[i]]))
@@ -1711,20 +1781,25 @@ printBtn.MouseButton1Click:Connect(function()
 	end)
 end)
 
+--=========================================================
+-- PRINT (auto = finest grid, printer style) and DRAW (your Detail)
+--=========================================================
 local busy = false
-drawBtn.MouseButton1Click:Connect(function()
+local function runJob(auto)
 	if busy then return end
 	busy = true
 	spawnSafe(function()
 		local ok, err = pcall(function()
-			local img = getImage()
+			local detail = auto and 0 or getDetail()
+			local img = getImage(detail)
 			if not img then return end
 			if not needCanvas() then return end
-			local detail = getDetail()
 
-			log("Building strokes... (" .. QUALITY[qIdx].name .. " / " .. AREAS[areaIdx].name .. ")")
+			local label = auto and "PRINT" or "DRAW"
+			log(label .. ": building strokes... (" .. QUALITY[qIdx].name .. " / "
+				.. AREAS[areaIdx].name .. " / brush " .. BRUSH[brushIdx].name .. ")")
 			task.wait(0.05)
-			local d, buf, info, reason = fit(img, detail, skipWhite)
+			local d, buf, info, reason = fit(img, detail, skipWhite, auto)
 			if not d then log("Fail: " .. tostring(reason) .. " (try Skip white: OFF)") return end
 
 			if codec and codec.Validate then
@@ -1732,20 +1807,29 @@ drawBtn.MouseButton1Click:Connect(function()
 				if okV and a == false then print("[DMP] Validate says:", a, b) end
 			end
 
-			-- 1) draw locally through the game's own controller
-			local okR, why, viaApi = render(d.commands, buf, clearFirst)
+			local function progress(i, n)
+				log(("%s %d%%  (%d/%d strokes)  grid %dx%d"):format(label,
+					math.floor(i * 100 / n), i, n, info.cols, info.rows))
+			end
+
+			-- 1) draw locally through the game's own controller (top to bottom, like a printer)
+			local okR, why, viaApi = render(d.commands, buf, clearFirst, progress)
 			-- 2) if the game did not take the strokes itself, also send the packed drawing
 			local fired = false
 			if not viaApi then fired = fireBuf(buf) end
 			local packTxt = buf and tostring(info.bytes) .. "b"
 				or ("PACK FAILED: " .. tostring(reason))
-			log(("render=%s api=%s sent=%s cmds=%d %s | %s"):format(
-				tostring(okR), tostring(viaApi), tostring(fired), info.cmds, packTxt, tostring(why)))
+			log(("%s done | render=%s api=%s sent=%s | grid %dx%d cmds=%d %s | %s"):format(
+				label, tostring(okR), tostring(viaApi), tostring(fired), info.cols, info.rows,
+				info.cmds, packTxt, tostring(why)))
 		end)
 		busy = false
 		if not ok then error(err, 0) end
 	end)
-end)
+end
+
+printBtn.MouseButton1Click:Connect(function() runJob(true) end)
+drawBtn.MouseButton1Click:Connect(function() runJob(false) end)
 
 print(("[DMP] v%s | canvas %dx%d | live=%s | instance=%s | remote=%s | codec=%s | ctrl=%s | packer=%s | limits=%d"):format(
 	VERSION, CANVAS.w, CANVAS.h, tostring(live ~= nil), tostring(inst ~= nil), tostring(draft ~= nil),
