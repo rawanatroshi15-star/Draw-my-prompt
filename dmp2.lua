@@ -1,17 +1,18 @@
 --[[=========================================================
-  DMP v3.2  |  Draw My Prompt - Image To Canvas
-  Canvas reads pixels via AssetService EditableImage (no HTTP freeze)
+  DMP v4.0  |  Draw My Prompt - Image To Canvas
+  Fixes: no freeze (capped decoder) + draws on YOUR canvas
 =========================================================]]
 
-local VERSION = "3.2"
+local VERSION = "4.0"
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local UIS = game:GetService("UserInputService")
 local AssetService = game:GetService("AssetService")
 local LP = Players.LocalPlayer
+local PG = LP:WaitForChild("PlayerGui")
 
 --=========================================================
--- 1) REMOTE / CODEC / CANVAS
+-- 1) REMOTE / CODEC
 --=========================================================
 local function findPath(root, path)
 	local cur = root
@@ -49,7 +50,6 @@ if codec and codec.Blank then
 	end
 end
 
--- drawing factory : ALWAYS a fresh table (never reuse blankBase)
 local function newDrawing(cmds)
 	local d = {}
 	if blankBase then
@@ -57,21 +57,15 @@ local function newDrawing(cmds)
 			if k ~= "commands" then d[k] = v end
 		end
 	end
-	d.v = 1
-	d.px = 1
-	d.width = CW
-	d.height = CH
+	d.v, d.px, d.width, d.height = 1, 1, CW, CH
 	d.commands = cmds
 	return d
 end
 
---=========================================================
--- 2) CAPTURE LIVE DRAWING (read only - never wipe it)
---=========================================================
 local live = nil
-if codec and type(codec.Pack) == "function" and hookfunction then
-	local old = codec.Pack
+if codec and codec.Pack and hookfunction then
 	pcall(function()
+		local old = codec.Pack
 		if clonefunction then
 			local okc, cl = pcall(clonefunction, old)
 			if okc then old = cl end
@@ -101,7 +95,92 @@ if draft and hookfunction then
 end
 
 --=========================================================
--- 3) PIXEL SOURCE
+-- 2) LOCAL CANVAS  (this is what you see on screen)
+--=========================================================
+local function findCanvas()
+	local best, bestArea = nil, 0
+	local okScan, list = pcall(function() return PG:GetDescendants() end)
+	if not okScan then return nil end
+	for _, d in ipairs(list) do
+		local okIs, isEd = pcall(function() return d:IsA("EditableImage") end)
+		if okIs and isEd then
+			local okS, sz = pcall(function() return d.Size end)
+			if okS and sz and sz.X > 1 and sz.Y > 1 then
+				local area = sz.X * sz.Y
+				if area > bestArea then best, bestArea = d, area end
+			end
+		end
+	end
+	return best
+end
+
+local function openCanvas()
+	local ed = findCanvas()
+	if not ed then return nil end
+	local okS, sz = pcall(function() return ed.Size end)
+	if not okS or not sz then return nil end
+	local w, h = math.floor(sz.X), math.floor(sz.Y)
+	if w < 4 or h < 4 or w > 2048 or h > 2048 then return nil end
+	local okB, buf = pcall(function() return ed:ReadPixelsBuffer(Vector2.zero, Vector2.new(w, h)) end)
+	if not okB or typeof(buf) ~= "buffer" then return nil end
+	return ed, w, h, buf
+end
+
+local function commit(ed, w, h, buf)
+	local ok, err = pcall(function()
+		ed:WritePixelsBuffer(Vector2.zero, Vector2.new(w, h), buf)
+	end)
+	return ok, err
+end
+
+-- paint the loaded image straight onto the local canvas
+local function paintImage(img)
+	local ed, w, h, buf = openCanvas()
+	if not ed then return false, "no local canvas" end
+	for y = 0, h - 1 do
+		local sy = math.floor(y * img.h / h)
+		if sy > img.h - 1 then sy = img.h - 1 end
+		local rowBase = y * w * 4
+		for x = 0, w - 1 do
+			local sx = math.floor(x * img.w / w)
+			if sx > img.w - 1 then sx = img.w - 1 end
+			local r, g, b, a = img.get(sx, sy)
+			local i = rowBase + x * 4
+			buffer.writeu8(buf, i, r)
+			buffer.writeu8(buf, i + 1, g)
+			buffer.writeu8(buf, i + 2, b)
+			buffer.writeu8(buf, i + 3, a)
+		end
+		if y % 64 == 0 then task.wait() end
+	end
+	local ok, err = commit(ed, w, h, buf)
+	return ok, err, w, h
+end
+
+local function paintTestLine()
+	local ed, w, h, buf = openCanvas()
+	if not ed then return false, "no local canvas" end
+	local y0 = math.floor(h * 0.5)
+	local thick = math.max(2, math.floor(h * 0.05))
+	for dy = -thick, thick do
+		local y = y0 + dy
+		if y >= 0 and y < h then
+			for x = math.floor(w * 0.2), math.floor(w * 0.8) do
+				local i = (y * w + x) * 4
+				buffer.writeu8(buf, i, 255)
+				buffer.writeu8(buf, i + 1, 40)
+				buffer.writeu8(buf, i + 2, 40)
+				buffer.writeu8(buf, i + 3, 255)
+			end
+		end
+		if dy % 16 == 0 then task.wait() end
+	end
+	local ok, err = commit(ed, w, h, buf)
+	return ok, err, w, h
+end
+
+--=========================================================
+-- 3) HTTP + SAFE PNG (hard caps: can never hang)
 --=========================================================
 local function urlEncode(s)
 	return (string.gsub(tostring(s), "([^%w%-%._~])", function(c)
@@ -109,57 +188,39 @@ local function urlEncode(s)
 	end))
 end
 
--- 3a) native : let Roblox download + decode the image
-local function loadNative(url, w, h)
-	local function try(u)
-		local ok, ed = pcall(function()
-			return AssetService:CreateEditableImageAsync(Content.fromUri(u))
-		end)
-		if not ok or not ed then return nil end
-		local ok2, size = pcall(function() return ed.Size end)
-		if not ok2 or not size or size.X < 1 or size.Y < 1 then return nil end
-		local sw, sh = math.floor(size.X), math.floor(size.Y)
-		local ok3, buf = pcall(function()
-			return ed:ReadPixelsBuffer(Vector2.zero, Vector2.new(sw, sh))
-		end)
-		if not ok3 or typeof(buf) ~= "buffer" then return nil end
-		return {
-			w = sw, h = sh,
-			get = function(x, y)
-				local i = (y * sw + x) * 4
-				return buffer.readu8(buf, i), buffer.readu8(buf, i + 1),
-					buffer.readu8(buf, i + 2), buffer.readu8(buf, i + 3)
-			end,
-		}
+local function httpBody(url)
+	local fn = (syn and syn.request) or (http and http.request) or request
+	local headers = {
+		["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+		["Accept"] = "image/png,image/*;q=0.8,*/*;q=0.5",
+	}
+	if fn then
+		local ok, res = pcall(fn, { Url = url, Method = "GET", Headers = headers })
+		if ok and type(res) == "table" and type(res.Body) == "string" and #res.Body > 0 then
+			return res.Body
+		end
 	end
-
-	local r = try(url)
-	if r then return r end
-	local e = urlEncode(url)
-	for _, u in ipairs({
-		("https://wsrv.nl/?url=%s&output=png&w=%d&h=%d&fit=cover"):format(e, w, h),
-		("https://images.weserv.nl/?url=%s&output=png&w=%d&h=%d&fit=cover"):format(e, w, h),
-	}) do
-		r = try(u)
-		if r then return r end
-		task.wait()
-	end
+	local ok2, b = pcall(function() return game:HttpGetAsync(url) end)
+	if ok2 and type(b) == "string" and #b > 0 then return b end
 	return nil
 end
 
--- 3b) fallback : tiny PNG through executor HTTP (max 96px, so cost is trivial)
 local LBASE  = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258}
 local LEXTRA = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0}
 local DBASE  = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577}
 local DEXTRA = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13}
+local OUT_CAP = 1200000   -- >>> the anti-freeze guard
 
 local function inflate(data)
 	local pos, bitbuf, bitcnt = 1, 0, 0
+	local dataLen = #data
+
 	local function bits(k)
 		local v = 0
 		for i = 0, k - 1 do
 			if bitcnt == 0 then
-				bitbuf = string.byte(data, pos) or 0
+				if pos > dataLen then error("inflate: eof") end
+				bitbuf = string.byte(data, pos)
 				pos = pos + 1
 				bitcnt = 8
 			end
@@ -169,7 +230,14 @@ local function inflate(data)
 		end
 		return v
 	end
+
 	local out, op = {}, 0
+	local function put(byte)
+		op = op + 1
+		if op > OUT_CAP then error("inflate: cap") end
+		out[op] = byte
+	end
+
 	local function buildTree(lengths, count)
 		local cnt = {}
 		for i = 1, 15 do cnt[i] = 0 end
@@ -177,28 +245,37 @@ local function inflate(data)
 			local l = lengths[i] or 0
 			if l > 0 then cnt[l] = cnt[l] + 1 end
 		end
-		local offs = { 0 }
+		local offs = { [1] = 0 }
 		for i = 1, 15 do offs[i + 1] = offs[i] + cnt[i] end
 		local cur = {}
 		for i = 1, 16 do cur[i] = offs[i] end
 		local syms = {}
 		for i = 1, count do
 			local l = lengths[i] or 0
-			if l > 0 then syms[cur[l] + 1] = i - 1; cur[l] = cur[l] + 1 end
+			if l > 0 then
+				syms[cur[l] + 1] = i - 1
+				cur[l] = cur[l] + 1
+			end
 		end
 		return cnt, syms
 	end
+
 	local function decode(cnt, syms)
 		local code, first, index = 0, 0, 0
 		for len = 1, 15 do
 			code = code * 2 + bits(1)
 			local c = cnt[len]
-			if code - first < c then return syms[index + code - first + 1] end
+			if code - first < c then
+				local s = syms[index + code - first + 1]
+				if s == nil then error("inflate: symbol") end
+				return s
+			end
 			index = index + c
 			first = (first + c) * 2
 		end
-		error("inflate")
+		error("inflate: bad code")
 	end
+
 	local litLen = {}
 	for i = 1, 144 do litLen[i] = 8 end
 	for i = 145, 256 do litLen[i] = 9 end
@@ -208,17 +285,20 @@ local function inflate(data)
 	local distLen = {}
 	for i = 1, 32 do distLen[i] = 5 end
 	local fDstC, fDstS = buildTree(distLen, 32)
+
 	local last = 0
 	repeat
 		last = bits(1)
 		local btype = bits(2)
 		if btype == 0 then
 			bitcnt, bitbuf = 0, 0
+			if pos + 3 > dataLen then error("inflate: stored eof") end
 			local lo = string.byte(data, pos) or 0
 			local hi = string.byte(data, pos + 1) or 0
 			local ln = lo + hi * 256
 			pos = pos + 4
-			for _ = 1, ln do op = op + 1; out[op] = string.byte(data, pos) or 0; pos = pos + 1 end
+			if pos + ln - 1 > dataLen then error("inflate: stored short") end
+			for _ = 1, ln do put(string.byte(data, pos)); pos = pos + 1 end
 		else
 			local lc, ls, dc, ds
 			if btype == 1 then
@@ -244,6 +324,7 @@ local function inflate(data)
 					else
 						for _ = 1, 11 + bits(7) do lens[i] = 0; i = i + 1 end
 					end
+					if i > total + 16 then error("inflate: len overflow") end
 				end
 				local a, b = {}, {}
 				for j = 1, hlit do a[j] = lens[j] or 0 end
@@ -251,23 +332,32 @@ local function inflate(data)
 				lc, ls = buildTree(a, hlit)
 				dc, ds = buildTree(b, hdist)
 			else
-				error("inflate block")
+				error("inflate: block type")
 			end
+
 			while true do
 				local s = decode(lc, ls)
-				if s < 256 then op = op + 1; out[op] = s
-				elseif s == 256 then break
+				if s < 256 then
+					put(s)
+				elseif s == 256 then
+					break
 				else
 					local li = s - 256
+					if li < 1 or li > 29 then error("inflate: length sym") end
 					local ln = LBASE[li] + bits(LEXTRA[li])
 					local dsym = decode(dc, ds)
+					if dsym + 1 < 1 or dsym + 1 > 30 then error("inflate: dist sym") end
 					local dist = DBASE[dsym + 1] + bits(DEXTRA[dsym + 1])
+					if dist > op then error("inflate: dist") end
 					local start = op - dist + 1
-					for k = 0, ln - 1 do out[op + 1] = out[start + k] or 0; op = op + 1 end
+					for k = 0, ln - 1 do
+						put(out[start + k])
+					end
 				end
 			end
 		end
 	until last == 1
+
 	local parts, buf, bi = {}, {}, 0
 	for i = 1, op do
 		bi = bi + 1
@@ -279,7 +369,9 @@ local function inflate(data)
 end
 
 local function decodePNG(bytes)
-	if string.sub(bytes, 1, 8) ~= "\137PNG\r\n\26\n" then return nil end
+	if type(bytes) ~= "string" or #bytes < 32 then return nil, "too small" end
+	if #bytes > 3000000 then return nil, "payload too big" end
+	if string.sub(bytes, 1, 8) ~= "\137PNG\r\n\26\n" then return nil, "not PNG" end
 	local pos, W, H, depth, ctype, interlace = 9, 0, 0, 8, 6, 0
 	local idat, pal, trns = {}, nil, nil
 	while pos + 8 <= #bytes do
@@ -295,11 +387,16 @@ local function decodePNG(bytes)
 		elseif tag == "IEND" then break end
 		pos = pos + 12 + len
 	end
-	if W == 0 or H == 0 or interlace ~= 0 or depth ~= 8 then return nil end
-	local raw = inflate(table.concat(idat))
+	if W < 1 or H < 1 or W > 4096 or H > 4096 then return nil, "bad size" end
+	if interlace ~= 0 then return nil, "interlaced" end
+	if depth ~= 8 then return nil, "depth " .. tostring(depth) end
 	local ch = ({ [0] = 1, [2] = 3, [3] = 1, [4] = 2, [6] = 4 })[ctype]
-	if not ch then return nil end
+	if not ch then return nil, "color type " .. tostring(ctype) end
+
+	local raw = inflate(table.concat(idat))
 	local stride = W * ch
+	if #raw < (stride + 1) * H then return nil, "truncated" end
+
 	local prev = {}
 	for i = 1, stride do prev[i] = 0 end
 	local rows, p = {}, 1
@@ -331,7 +428,9 @@ local function decodePNG(bytes)
 		end
 		prev = row
 		rows[y] = row
+		if y % 128 == 0 then task.wait() end
 	end
+
 	local function get(x, y)
 		local row = rows[y]
 		if not row then return 0, 0, 0, 0 end
@@ -346,45 +445,51 @@ local function decodePNG(bytes)
 	return { w = W, h = H, get = get }
 end
 
-local function httpBody(url)
-	local fn = (syn and syn.request) or (http and http.request) or request
-	local headers = {
-		["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-		["Accept"] = "image/png,image/*;q=0.8,*/*;q=0.5",
-	}
-	if fn then
-		local ok, res = pcall(fn, { Url = url, Method = "GET", Headers = headers })
-		if ok and type(res) == "table" and type(res.Body) == "string" and #res.Body > 0 then
-			return res.Body
-		end
-	end
-	local ok2, b = pcall(function() return game:HttpGetAsync(url) end)
-	if ok2 and type(b) == "string" and #b > 0 then return b end
-	return nil
+--=========================================================
+-- 4) LOADERS
+--=========================================================
+local function fromRobloxAsset(uri)
+	local ok, ed = pcall(function()
+		return AssetService:CreateEditableImageAsync(Content.fromUri(uri))
+	end)
+	if not ok or not ed then return nil, "roblox could not load it" end
+	local okS, sz = pcall(function() return ed.Size end)
+	if not okS or not sz or sz.X < 1 or sz.Y < 1 then return nil, "empty image" end
+	local w, h = math.floor(sz.X), math.floor(sz.Y)
+	local okB, buf = pcall(function() return ed:ReadPixelsBuffer(Vector2.zero, Vector2.new(w, h)) end)
+	if not okB or typeof(buf) ~= "buffer" then return nil, "read failed" end
+	return {
+		w = w, h = h,
+		get = function(x, y)
+			local i = (y * w + x) * 4
+			return buffer.readu8(buf, i), buffer.readu8(buf, i+1),
+				buffer.readu8(buf, i+2), buffer.readu8(buf, i+3)
+		end,
+	}, nil
 end
 
-local function loadHTTP(url, w, h)
-	w = math.min(w, 96)
-	h = math.min(h, 96)
+local function fromURL(url, w, h)
+	local img, err = fromRobloxAsset(url)
+	if img then return img end
+	w, h = math.min(w, 80), math.min(h, 80)
 	local e = urlEncode(url)
-	local list = {
+	for _, u in ipairs({
 		("https://wsrv.nl/?url=%s&output=png&w=%d&h=%d&fit=cover"):format(e, w, h),
 		("https://images.weserv.nl/?url=%s&output=png&w=%d&h=%d&fit=cover"):format(e, w, h),
-		url,
-	}
-	for _, u in ipairs(list) do
+	}) do
 		task.wait(0.05)
 		local body = httpBody(u)
 		if body then
-			local img = decodePNG(body)
-			if img then return img end
+			local okp, im, derr = pcall(decodePNG, body)
+			if okp and im then return im end
+			err = okp and derr or im
 		end
 	end
-	return nil
+	return nil, err or "all sources failed"
 end
 
 --=========================================================
--- 4) COMMANDS
+-- 5) STROKES
 --=========================================================
 local function quant(v)
 	local q = math.floor(v / 64) * 64 + 32
@@ -441,7 +546,7 @@ local function buildCommands(img, cols, rows, skipWhite)
 				gx = gx + 1
 			end
 		end
-		if gy % 8 == 0 then task.wait() end
+		if gy % 16 == 0 then task.wait() end
 	end
 	return cmds
 end
@@ -459,11 +564,11 @@ local function packCmds(cmds)
 	local d = newDrawing(cmds)
 	if codec and codec.Validate then
 		local okv, rv = pcall(codec.Validate, d)
-		if okv and rv == false then return nil, "validate failed" end
+		if okv and rv == false then return nil, "validate" end
 	end
 	if not (codec and codec.Pack) then return nil, "no codec" end
 	local okp, packed = pcall(codec.Pack, d)
-	if not okp or typeof(packed) ~= "buffer" then return nil, "pack failed" end
+	if not okp or typeof(packed) ~= "buffer" then return nil, "pack" end
 	return packed, nil, d
 end
 
@@ -477,9 +582,8 @@ local function fit(img, detail, skipWhite)
 		if #cmds > 0 then
 			local packed, err, d = packCmds(cmds)
 			if packed then
-				local n = buffer.len(packed)
-				last = { cols = cols, rows = rows, cmds = #cmds, bytes = n }
-				if #cmds <= maxC and n <= maxB then return d, packed, last end
+				last = { cols = cols, rows = rows, cmds = #cmds, bytes = buffer.len(packed) }
+				if #cmds <= maxC and last.bytes <= maxB then return d, packed, last end
 			end
 		end
 		cols = math.max(8, math.floor(cols * 0.72))
@@ -487,10 +591,7 @@ local function fit(img, detail, skipWhite)
 	return nil, nil, last
 end
 
---=========================================================
--- 5) SEND
---=========================================================
-local function send(drawing, packed)
+local function sendRemote(drawing, packed)
 	if not draft then return false, "no remote" end
 	if live and live ~= drawing and type(live.commands) == "table" then
 		local arr = {}
@@ -511,7 +612,7 @@ end
 local gui
 do
 	local ok, cg = pcall(function() return game:GetService("CoreGui") end)
-	local host = ok and cg or LP:WaitForChild("PlayerGui")
+	local host = ok and cg or PG
 	local old = host:FindFirstChild("DMP_GUI")
 	if old then old:Destroy() end
 	gui = Instance.new("ScreenGui")
@@ -523,7 +624,7 @@ do
 end
 
 local main = Instance.new("Frame")
-main.Size = UDim2.fromOffset(300, 214)
+main.Size = UDim2.fromOffset(302, 218)
 main.Position = UDim2.new(0, 20, 0, 90)
 main.BackgroundColor3 = Color3.fromRGB(22, 22, 26)
 main.BorderSizePixel = 0
@@ -565,11 +666,11 @@ UIS.InputChanged:Connect(function(i)
 end)
 
 local urlBox = Instance.new("TextBox")
-urlBox.Size = UDim2.new(1, -20, 0, 32)
-urlBox.Position = UDim2.new(0, 10, 0, 38)
+urlBox.Size = UDim2.new(1, -20, 0, 30)
+urlBox.Position = UDim2.new(0, 10, 0, 36)
 urlBox.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
 urlBox.BorderSizePixel = 0
-urlBox.PlaceholderText = "Paste image URL"
+urlBox.PlaceholderText = "Image URL  or  Roblox asset id"
 urlBox.ClearTextOnFocus = false
 urlBox.TextColor3 = Color3.fromRGB(235, 235, 245)
 urlBox.PlaceholderColor3 = Color3.fromRGB(120, 120, 135)
@@ -583,7 +684,7 @@ up.PaddingLeft = UDim.new(0, 8)
 
 local detailBox = Instance.new("TextBox")
 detailBox.Size = UDim2.fromOffset(58, 26)
-detailBox.Position = UDim2.new(0, 10, 0, 78)
+detailBox.Position = UDim2.new(0, 10, 0, 74)
 detailBox.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
 detailBox.BorderSizePixel = 0
 detailBox.Text = "44"
@@ -594,8 +695,8 @@ detailBox.Parent = main
 Instance.new("UICorner", detailBox).CornerRadius = UDim.new(0, 6)
 
 local dLbl = Instance.new("TextLabel")
-dLbl.Size = UDim2.fromOffset(120, 26)
-dLbl.Position = UDim2.new(0, 74, 0, 78)
+dLbl.Size = UDim2.fromOffset(116, 26)
+dLbl.Position = UDim2.new(0, 74, 0, 74)
 dLbl.BackgroundTransparency = 1
 dLbl.Text = "Detail (columns)"
 dLbl.TextColor3 = Color3.fromRGB(150, 150, 165)
@@ -606,7 +707,7 @@ dLbl.Parent = main
 
 local skipBtn = Instance.new("TextButton")
 skipBtn.Size = UDim2.fromOffset(96, 26)
-skipBtn.Position = UDim2.new(1, -106, 0, 78)
+skipBtn.Position = UDim2.new(1, -106, 0, 74)
 skipBtn.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
 skipBtn.BorderSizePixel = 0
 skipBtn.Text = "Skip white: ON"
@@ -625,7 +726,7 @@ end)
 local function mkBtn(text, x, w, col)
 	local b = Instance.new("TextButton")
 	b.Size = UDim2.new(w, -6, 0, 32)
-	b.Position = UDim2.new(x, 8, 0, 112)
+	b.Position = UDim2.new(x, 8, 0, 108)
 	b.BackgroundColor3 = col
 	b.BorderSizePixel = 0
 	b.Text = text
@@ -642,8 +743,8 @@ local testBtn  = mkBtn("TEST DOT",   0.34, 0.3, Color3.fromRGB(84, 70, 120))
 local drawBtn  = mkBtn("DRAW",       0.64, 0.36, Color3.fromRGB(40, 130, 76))
 
 local logLbl = Instance.new("TextLabel")
-logLbl.Size = UDim2.new(1, -20, 0, 58)
-logLbl.Position = UDim2.new(0, 10, 0, 150)
+logLbl.Size = UDim2.new(1, -20, 0, 62)
+logLbl.Position = UDim2.new(0, 10, 0, 146)
 logLbl.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
 logLbl.BorderSizePixel = 0
 logLbl.Text = "Ready."
@@ -667,30 +768,65 @@ end
 --=========================================================
 -- 7) ACTIONS
 --=========================================================
-local cache = { url = nil, img = nil }
+local cache = { key = nil, img = nil }
+
+local function resolveSource(wantW, wantH)
+	local text = (urlBox.Text or ""):gsub("%s", "")
+	if #text < 2 then return nil, "Paste a URL or an asset id." end
+
+	local digits = text:match("^rbxassetid://(%d+)$") or text:match("^assetid://(%d+)$")
+		or text:match("^rbxasset://(%d+)$") or text:match("^(%d%d%d%d+)$")
+
+	if digits then
+		local uri = "rbxassetid://" .. digits
+		local img, err = fromRobloxAsset(uri)
+		if img then return img end
+		return nil, "asset " .. digits .. ": " .. tostring(err)
+	end
+
+	if text:match("^https?://") then
+		local img, err = fromURL(text, wantW, wantH)
+		if img then return img end
+		return nil, tostring(err)
+	end
+
+	return nil, "Not a URL and not an asset id."
+end
 
 local function getImage()
-	local url = urlBox.Text
-	if not url or #url < 8 then log("Paste a URL first.") return nil end
-	if cache.img and cache.url == url then return cache.img end
+	local key = (urlBox.Text or "")
+	if cache.img and cache.key == key then return cache.img end
 	local detail = math.clamp(tonumber(detailBox.Text) or 44, 8, 140)
 	local h = math.max(8, math.floor(detail * CH / CW))
-
-	log("Loading image...")
+	log("Loading...")
 	task.wait(0.05)
-	local img = loadNative(url, math.floor(detail), h)
-	if not img then
-		log("Native failed, trying HTTP...")
-		img = loadHTTP(url, math.floor(detail), h)
-	end
-	if not img then
-		log("Image failed. Use a direct .png link.")
-		return nil
-	end
-	cache.url, cache.img = url, img
+	local img, err = resolveSource(math.floor(detail), h)
+	if not img then log("Load failed: " .. tostring(err)) return nil end
+	cache.key, cache.img = key, img
 	log("Image OK " .. img.w .. "x" .. img.h)
 	return img
 end
+
+testBtn.MouseButton1Click:Connect(function()
+	task.spawn(function()
+		local okP, errP, w, h = paintTestLine()
+		local cmds = {
+			{
+				kind = "stroke", layer = 1, erase = false,
+				color = { 255, 40, 40 }, opacity = 1, size = 20,
+				length = 200,
+				points = { CW / 2 - 100, CH / 2, CW / 2 + 100, CH / 2 },
+				widths = { 115, 115 },
+			},
+		}
+		local packed, err, d = packCmds(cmds)
+		local sent, serr = false, "pack failed"
+		if packed then sent, serr = sendRemote(d, packed) end
+		log(("TEST local=%s%s remote=%s"):format(
+			tostring(okP), okP and ("(" .. tostring(w) .. "x" .. tostring(h) .. ")") or ("(" .. tostring(errP) .. ")"),
+			tostring(sent)))
+	end)
+end)
 
 printBtn.MouseButton1Click:Connect(function()
 	task.spawn(function()
@@ -703,24 +839,6 @@ printBtn.MouseButton1Click:Connect(function()
 	end)
 end)
 
-testBtn.MouseButton1Click:Connect(function()
-	task.spawn(function()
-		local cmds = {
-			{
-				kind = "stroke", layer = 1, erase = false,
-				color = { 255, 40, 40 }, opacity = 1, size = 20,
-				length = 200,
-				points = { CW / 2 - 100, CH / 2, CW / 2 + 100, CH / 2 },
-				widths = { 115, 115 },
-			},
-		}
-		local packed, err, d = packCmds(cmds)
-		if not packed then log("Pack failed: " .. tostring(err)) return end
-		local ok, serr = send(d, packed)
-		log(("TEST cmds=%d bytes=%d sent=%s %s"):format(#cmds, buffer.len(packed), tostring(ok), serr or ""))
-	end)
-end)
-
 local busy = false
 drawBtn.MouseButton1Click:Connect(function()
 	if busy then return end
@@ -730,20 +848,32 @@ drawBtn.MouseButton1Click:Connect(function()
 			local img = getImage()
 			if not img then return end
 			local detail = math.clamp(tonumber(detailBox.Text) or 44, 8, 140)
-			log("Building...")
+			log("Painting your canvas...")
+			task.wait(0.05)
+			local okP, errP, w, h = paintImage(img)
+			log("Building strokes...")
 			task.wait(0.05)
 			local d, packed, info = fit(img, detail, skipWhite)
 			if not packed then log("Too big. Lower Detail and retry.") return end
-			log(("cmds=%d bytes=%d grid=%dx%d"):format(info.cmds, info.bytes, info.cols, info.rows))
-			local s, serr = send(d, packed)
-			if not s then log("Send failed: " .. tostring(serr)) end
+			local sent, serr = sendRemote(d, packed)
+			log(("local=%s remote=%s cmds=%d bytes=%d"):format(
+				okP and "ok" or tostring(errP), sent and "ok" or tostring(serr),
+				info.cmds, info.bytes))
 		end)
 		if not ok then log("Error: " .. tostring(err)) end
 		busy = false
 	end)
 end)
 
-print("[DMP] v" .. VERSION .. " loaded | canvas " .. CW .. "x" .. CH ..
-	" | remote=" .. (draft and "yes" or "no") ..
-	" | codec=" .. (codec and "yes" or "no") ..
-	" | live=" .. (live and "yes" or "no"))
+do
+	local ed = findCanvas()
+	local desc = "none"
+	if ed then
+		local okS, sz = pcall(function() return ed.Size end)
+		desc = okS and (math.floor(sz.X) .. "x" .. math.floor(sz.Y)) or "found"
+	end
+	print("[DMP] v" .. VERSION .. " | canvas " .. CW .. "x" .. CH ..
+		" | remote=" .. (draft and "yes" or "no") ..
+		" | codec=" .. (codec and "yes" or "no") ..
+		" | localCanvas=" .. desc)
+end
