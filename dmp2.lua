@@ -1,16 +1,17 @@
 --[[=========================================================
-  DMP v3.0  |  Draw My Prompt - Image To Canvas
-  Target : Roblox live drawing sessions  (DraftDrawing)
-  Load   : loadstring(game:HttpGet(".../dmp3.lua"))()
+  DMP v3.1  |  Draw My Prompt - Image To Canvas
+  Target : Roblox live drawing sessions (DraftDrawing + DrawingCodec)
+  Load   : loadstring(game:HttpGet(".../dmp2.lua?v=3.1", true))()
 =========================================================]]
 
-local VERSION = "3.0"
+local VERSION = "3.1"
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
+local UIS = game:GetService("UserInputService")
 local LP = Players.LocalPlayer
 
 --=========================================================
--- 1) FIND REMOTE + CODEC
+-- 1) REMOTE + CODEC + CANVAS
 --=========================================================
 local function findPath(root, path)
 	local cur = root
@@ -50,37 +51,84 @@ if codec and codec.Blank then
 	end
 end
 
--- learn the real args the game sends (passive, invisible)
-local learned = { tag = "draft", n = 2, got = false }
-if draft and hookfunction then
+--=========================================================
+-- 2) CAPTURE THE LIVE DRAWING (this is the fix)
+--=========================================================
+getgenv().DMP_LIVE = nil
+local live = nil
+
+if codec and type(codec.Pack) == "function" then
+	pcall(function()
+		local old = codec.Pack
+		if clonefunction then
+			local okc, cl = pcall(clonefunction, old)
+			if okc then old = cl end
+		end
+		hookfunction(codec.Pack, function(d, ...)
+			if type(d) == "table" then
+				live = d
+				getgenv().DMP_LIVE = d
+			end
+			return old(d, ...)
+		end)
+	end)
+end
+
+if codec and type(codec.Validate) == "function" then
+	pcall(function()
+		local oldv = codec.Validate
+		if clonefunction then
+			local okc, cl = pcall(clonefunction, oldv)
+			if okc then oldv = cl end
+		end
+		hookfunction(codec.Validate, function(d, ...)
+			if type(d) == "table" and not live then
+				live = d
+				getgenv().DMP_LIVE = d
+			end
+			return oldv(d, ...)
+		end)
+	end)
+end
+
+-- learn the exact args the game sends (passive)
+local learned = { tag = "draft", n = 2 }
+if draft then
 	pcall(function()
 		local old = draft.FireServer
-		hookfunction(old, function(self, ...)
+		if clonefunction then
+			local okc, cl = pcall(clonefunction, old)
+			if okc then old = cl end
+		end
+		hookfunction(draft.FireServer, function(self, ...)
 			local a = table.pack(...)
 			if typeof(a[1]) == "string" then learned.tag = a[1] end
 			if type(a[2]) == "number" then learned.n = a[2] end
-			learned.got = true
 			return old(self, ...)
 		end)
 	end)
 end
 
 --=========================================================
--- 2) HTTP
+-- 3) HTTP  (async only - never blocks the game)
 --=========================================================
 local function httpGet(url)
-	local ok, body
-	if syn and syn.request then
-		ok, body = pcall(function() return syn.request({ Url = url, Method = "GET" }).Body end)
-	elseif request then
-		ok, body = pcall(function() return request({ Url = url, Method = "GET" }).Body end)
-	elseif http and http.request then
-		ok, body = pcall(function() return http.request({ Url = url, Method = "GET" }).Body end)
+	local headers = {
+		["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+		["Accept"] = "image/png,image/*;q=0.8,*/*;q=0.5",
+	}
+	local fn = (syn and syn.request) or (http and http.request) or request
+	if fn then
+		local ok, res = pcall(fn, { Url = url, Method = "GET", Headers = headers })
+		if ok and type(res) == "table" and type(res.Body) == "string" and #res.Body > 0 then
+			return res.Body
+		end
 	end
-	if ok and type(body) == "string" and #body > 0 then return body end
-	ok, body = pcall(function() return game:HttpGet(url, true) end)
-	if ok and type(body) == "string" and #body > 0 then return body end
-	return nil, tostring(body)
+	local ok2, body = pcall(function()
+		return game:HttpGetAsync(url)
+	end)
+	if ok2 and type(body) == "string" and #body > 0 then return body end
+	return nil
 end
 
 local function urlEncode(s)
@@ -89,8 +137,17 @@ local function urlEncode(s)
 	end))
 end
 
+local function buildMirrors(url, w, h)
+	local e = urlEncode(url)
+	return {
+		("https://wsrv.nl/?url=%s&output=png&w=%d&h=%d&fit=cover"):format(e, w, h),
+		("https://images.weserv.nl/?url=%s&output=png&w=%d&h=%d&fit=cover"):format(e, w, h),
+		url,
+	}
+end
+
 --=========================================================
--- 3) INFLATE (pure Lua)
+-- 4) INFLATE (pure Lua, PNG)
 --=========================================================
 local LBASE  = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258}
 local LEXTRA = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0}
@@ -175,7 +232,7 @@ local function inflate(data)
 			local hi = string.byte(data, pos + 1) or 0
 			local ln = lo + hi * 256
 			pos = pos + 4
-			for i = 1, ln do
+			for _ = 1, ln do
 				op = op + 1
 				out[op] = string.byte(data, pos) or 0
 				pos = pos + 1
@@ -213,7 +270,7 @@ local function inflate(data)
 				lc, ls = buildTree(a, hlit)
 				dc, ds = buildTree(b, hdist)
 			else
-				error("inflate: bad block type")
+				error("inflate: bad block")
 			end
 
 			while true do
@@ -252,10 +309,10 @@ local function inflate(data)
 end
 
 --=========================================================
--- 4) PNG DECODER
+-- 5) PNG DECODER
 --=========================================================
 local function decodePNG(bytes)
-	if string.sub(bytes, 1, 8) ~= "\137PNG\r\n\26\n" then return nil, "not a PNG" end
+	if string.sub(bytes, 1, 8) ~= "\137PNG\r\n\26\n" then return nil, "not PNG" end
 	local pos = 9
 	local W, H, depth, ctype, interlace = 0, 0, 8, 6, 0
 	local idat, pal, trns = {}, nil, nil
@@ -277,13 +334,13 @@ local function decodePNG(bytes)
 		pos = pos + 12 + len
 	end
 
-	if W == 0 or H == 0 then return nil, "bad PNG header" end
-	if interlace ~= 0 then return nil, "interlaced PNG" end
-	if depth ~= 8 then return nil, "PNG depth " .. tostring(depth) end
+	if W == 0 or H == 0 then return nil, "bad header" end
+	if interlace ~= 0 then return nil, "interlaced" end
+	if depth ~= 8 then return nil, "depth " .. tostring(depth) end
 
 	local raw = inflate(table.concat(idat))
 	local channels = ({ [0] = 1, [2] = 3, [3] = 1, [4] = 2, [6] = 4 })[ctype]
-	if not channels then return nil, "PNG color type " .. tostring(ctype) end
+	if not channels then return nil, "colortype " .. tostring(ctype) end
 
 	local bpp = channels
 	local stride = W * bpp
@@ -342,9 +399,9 @@ local function decodePNG(bytes)
 			local idx = row[x + 1] or 0
 			local r = string.byte(pal or "", idx * 3 + 1) or 0
 			local g = string.byte(pal or "", idx * 3 + 2) or 0
-			local b = string.byte(pal or "", idx * 3 + 3) or 0
+			local bb = string.byte(pal or "", idx * 3 + 3) or 0
 			local a = trns and (string.byte(trns, idx + 1) or 255) or 255
-			return r, g, b, a
+			return r, g, bb, a
 		end
 		return 0, 0, 0, 255
 	end
@@ -353,11 +410,12 @@ local function decodePNG(bytes)
 end
 
 --=========================================================
--- 5) IMAGE  ->  COMMANDS
+-- 6) IMAGE -> COMMANDS
 --=========================================================
 local function quant(v)
 	local q = math.floor(v / 64) * 64 + 32
 	if q > 255 then q = 255 end
+	if q < 0 then q = 0 end
 	return q
 end
 
@@ -378,7 +436,7 @@ local function buildCommands(img, cols, rows, skipWhite)
 			if a and a < 40 then keep = false end
 			if keep then
 				r, g, b = quant(r), quant(g), quant(b)
-				if skipWhite and r > 200 and g > 200 and b > 200 then keep = false end
+				if skipWhite and r > 205 and g > 205 and b > 205 then keep = false end
 			end
 			line[gx] = keep and { r, g, b } or false
 		end
@@ -406,14 +464,14 @@ local function buildCommands(img, cols, rows, skipWhite)
 				end
 				local x1 = (first + 0.5) * cw
 				local x2 = (gx + 0.5) * cw
-				if x2 - x1 < 0.5 then x2 = x1 + 0.5 end
+				if x2 - x1 < 0.6 then x2 = x1 + 0.6 end
 				cmds[#cmds + 1] = {
 					kind = "stroke",
 					layer = 1,
 					erase = false,
 					color = { c[1], c[2], c[3] },
 					opacity = 1,
-					size = ch,
+					size = math.max(1, ch),
 					length = x2 - x1,
 					points = { x1, y, x2, y },
 					widths = { 115, 115 },
@@ -434,7 +492,7 @@ local function makeDrawing(cmds)
 	return { v = 1, px = 1, width = CW, height = CH, commands = cmds }
 end
 
-local function maxLimits()
+local function limits()
 	local mc, mb = 400, math.huge
 	if codec then
 		mc = tonumber(codec.MaxCommands) or mc
@@ -444,7 +502,7 @@ local function maxLimits()
 end
 
 local function packFor(img, detail, skipWhite)
-	local maxCmds, maxBytes = maxLimits()
+	local maxCmds, maxBytes = limits()
 	local cols = math.max(4, math.floor(detail))
 	local last = nil
 	for _ = 1, 7 do
@@ -474,7 +532,7 @@ local function packFor(img, detail, skipWhite)
 end
 
 --=========================================================
--- 6) UI
+-- 7) UI
 --=========================================================
 local gui
 do
@@ -522,7 +580,6 @@ local hc = Instance.new("UICorner")
 hc.CornerRadius = UDim.new(0, 10)
 hc.Parent = header
 
--- drag
 local dragging, dragStart, startPos = false, nil, nil
 header.InputBegan:Connect(function(input)
 	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
@@ -536,7 +593,7 @@ header.InputEnded:Connect(function(input)
 		dragging = false
 	end
 end)
-game:GetService("UserInputService").InputChanged:Connect(function(input)
+UIS.InputChanged:Connect(function(input)
 	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
 		local d = input.Position - dragStart
 		main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
@@ -548,13 +605,13 @@ urlBox.Size = UDim2.new(1, -20, 0, 32)
 urlBox.Position = UDim2.new(0, 10, 0, 38)
 urlBox.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
 urlBox.BorderSizePixel = 0
-urlBox.PlaceholderText = "Paste image URL (Google / any direct link)"
+urlBox.PlaceholderText = "Paste image URL"
 urlBox.Text = ""
 urlBox.ClearTextOnFocus = false
 urlBox.TextColor3 = Color3.fromRGB(235, 235, 245)
 urlBox.PlaceholderColor3 = Color3.fromRGB(120, 120, 135)
 urlBox.Font = Enum.Font.Gotham
-urlBox.TextSize = 12
+urlBox.TextSize = 11
 urlBox.TextXAlignment = Enum.TextXAlignment.Left
 urlBox.Parent = main
 Instance.new("UICorner", urlBox).CornerRadius = UDim.new(0, 6)
@@ -626,7 +683,7 @@ logLbl.Size = UDim2.new(1, -20, 0, 58)
 logLbl.Position = UDim2.new(0, 10, 0, 150)
 logLbl.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
 logLbl.BorderSizePixel = 0
-logLbl.Text = "Ready. Paste a URL."
+logLbl.Text = "Ready."
 logLbl.TextColor3 = Color3.fromRGB(160, 200, 255)
 logLbl.Font = Enum.Font.Code
 logLbl.TextSize = 11
@@ -645,124 +702,134 @@ local function log(msg)
 end
 
 --=========================================================
--- 7) ACTIONS
+-- 8) ACTIONS
 --=========================================================
-local cache = { url = nil, detail = nil, img = nil }
+local cache = { url = nil, img = nil }
 
-local function getImage()
+local function getImage(detail)
 	local url = urlBox.Text
 	if url == nil or #url < 8 then
 		log("Paste a valid image URL first.")
 		return nil
 	end
-	local detail = tonumber(detailBox.Text) or 44
-	detail = math.clamp(detail, 8, 120)
+	if cache.img and cache.url == url then return cache.img end
 
-	if cache.img and cache.url == url then return cache.img, detail end
+	local w = math.max(16, math.floor(detail))
+	local h = math.max(16, math.floor(detail * CH / CW))
 
-	log("Downloading image...")
-	local w = math.max(8, math.floor(detail))
-	local h = math.max(8, math.floor(detail * CH / CW))
-
-	local tries = {
-		"https://images.weserv.nl/?url=" .. urlEncode(url) .. "&w=" .. w .. "&h=" .. h .. "&output=png&fit=inside&il",
-		url,
-	}
-	local err = "unknown"
-	for _, u in ipairs(tries) do
-		local body, herr = httpGet(u)
+	local mirrors = buildMirrors(url, w, h)
+	for i, u in ipairs(mirrors) do
+		log("Downloading (try " .. i .. "/" .. #mirrors .. ")...")
+		task.wait(0.05)
+		local body = httpGet(u)
 		if body then
-			local img, derr = decodePNG(body)
+			local img, err = decodePNG(body)
 			if img then
 				cache.url, cache.img = url, img
-				log("Image OK  " .. img.w .. "x" .. img.h)
-				return img, detail
+				log("Image OK " .. img.w .. "x" .. img.h)
+				return img
 			end
-			err = derr or "decode failed"
+			log("Try " .. i .. " decode: " .. tostring(err))
 		else
-			err = herr or "http failed"
+			log("Try " .. i .. " no response")
 		end
 	end
-	log("Load failed: " .. tostring(err))
+	log("Failed. Use a direct .png link, or lower Detail.")
 	return nil
 end
 
-local function fire(drawing, packed)
-	if not draft then
-		log("DraftDrawing remote not found. Join a drawing round first.")
+-- push commands into the game's OWN drawing object so your canvas renders them
+local function applyLive(cmds)
+	local obj = live or getgenv().DMP_LIVE
+	if not obj or type(obj.commands) ~= "table" then
 		return false
 	end
+	local t = obj.commands
+	for i = #t, 1, -1 do t[i] = nil end
+	for i = 1, #cmds do t[i] = cmds[i] end
+	if type(obj.width) == "number" then obj.width = CW end
+	if type(obj.height) == "number" then obj.height = CH end
+	return true
+end
+
+local function send(drawing, packed)
+	if not draft then
+		log("DraftDrawing not found - join a round first.")
+		return
+	end
+	local wrote = applyLive(drawing.commands)
 	local ok, err = pcall(function()
 		draft:FireServer(learned.tag, learned.n, packed)
 	end)
 	if ok then
-		log("Sent! cmds=" .. #drawing.commands .. "  bytes=" .. buffer.len(packed))
-		return true
+		log("Sent! cmds=" .. #drawing.commands .. " bytes=" .. buffer.len(packed) ..
+			" local=" .. (wrote and "yes" or "no"))
+	else
+		log("Send error: " .. tostring(err))
 	end
-	log("Send error: " .. tostring(err))
-	return false
 end
 
 printBtn.MouseButton1Click:Connect(function()
-	local img, detail = getImage()
-	if not img then return end
-	log("Building...")
-	local drawing, packed, info = packFor(img, detail, skipWhite)
-	if not packed then
-		log("Could not fit image. Lower Detail (try 24-32).")
-		return
-	end
-	log(string.format("cmds=%d bytes=%d grid=%dx%d", info.cmds, info.bytes, info.cols, info.rows))
-	local c = drawing.commands[1]
-	if c then
-		print("[DMP] sample:", c.kind, c.size, c.color[1], c.color[2], c.color[3],
-			c.points[1], c.points[2], c.points[3], c.points[4])
-	end
+	task.spawn(function()
+		local detail = math.clamp(tonumber(detailBox.Text) or 44, 8, 140)
+		local img = getImage(detail)
+		if not img then return end
+		local drawing, packed, info = packFor(img, detail, skipWhite)
+		if not packed then
+			log("Too big. Lower Detail (try 24-32).")
+			return
+		end
+		log(string.format("cmds=%d bytes=%d grid=%dx%d", info.cmds, info.bytes, info.cols, info.rows))
+	end)
 end)
 
 testBtn.MouseButton1Click:Connect(function()
-	local cmds = {
-		{
-			kind = "stroke", layer = 1, erase = false,
-			color = { 255, 40, 40 }, opacity = 1, size = 18,
-			length = 120,
-			points = { CW / 2 - 60, CH / 2, CW / 2 + 60, CH / 2 },
-			widths = { 115, 115 },
-		},
-	}
-	local drawing = makeDrawing(cmds)
-	if not codec or not codec.Pack then
-		log("Codec not found.")
-		return
-	end
-	local ok, packed = pcall(codec.Pack, drawing)
-	if not ok or typeof(packed) ~= "buffer" then
-		log("Pack failed: " .. tostring(packed))
-		return
-	end
-	fire(drawing, packed)
+	task.spawn(function()
+		if not codec or not codec.Pack then log("Codec missing.") return end
+		local cmds = {
+			{
+				kind = "stroke", layer = 1, erase = false,
+				color = { 255, 40, 40 }, opacity = 1, size = 20,
+				length = 200,
+				points = { CW / 2 - 100, CH / 2, CW / 2 + 100, CH / 2 },
+				widths = { 115, 115 },
+			},
+		}
+		local drawing = makeDrawing(cmds)
+		local ok, packed = pcall(codec.Pack, drawing)
+		if not ok or typeof(packed) ~= "buffer" then
+			log("Pack failed: " .. tostring(packed))
+			return
+		end
+		send(drawing, packed)
+	end)
 end)
 
 local busy = false
 drawBtn.MouseButton1Click:Connect(function()
 	if busy then return end
 	busy = true
-	local ok, err = pcall(function()
-		local img, detail = getImage()
-		if not img then return end
-		log("Building...")
-		local drawing, packed, info = packFor(img, detail, skipWhite)
-		if not packed then
-			log("Too big. Lower Detail and retry.")
-			return
-		end
-		log(string.format("cmds=%d bytes=%d grid=%dx%d", info.cmds, info.bytes, info.cols, info.rows))
-		fire(drawing, packed)
+	task.spawn(function()
+		local ok, err = pcall(function()
+			local detail = math.clamp(tonumber(detailBox.Text) or 44, 8, 140)
+			local img = getImage(detail)
+			if not img then return end
+			log("Building...")
+			task.wait(0.05)
+			local drawing, packed, info = packFor(img, detail, skipWhite)
+			if not packed then
+				log("Too big. Lower Detail and retry.")
+				return
+			end
+			log(string.format("cmds=%d bytes=%d grid=%dx%d", info.cmds, info.bytes, info.cols, info.rows))
+			send(drawing, packed)
+		end)
+		if not ok then log("Error: " .. tostring(err)) end
+		busy = false
 	end)
-	if not ok then log("Error: " .. tostring(err)) end
-	busy = false
 end)
 
 print("[DMP] v" .. VERSION .. " loaded | canvas " .. CW .. "x" .. CH ..
 	" | remote=" .. (draft and draft:GetFullName() or "none") ..
-	" | codec=" .. (codec and "yes" or "no"))
+	" | codec=" .. (codec and "yes" or "no") ..
+	" | live=" .. (live and "yes" or "no"))
