@@ -1,11 +1,15 @@
 --[[=========================================================
-  DMP v5.0  |  Draw My Prompt - Image To Canvas
-  Fixes: thread capability, early Instance capture,
-         live-drawing sniffing + real renderer hook,
-         schema/size cloned from the game itself
+  DMP v5.1  |  Draw My Prompt - Image To Canvas
+  v5.1 fixes:
+   * hookfunction recursion -> clonefunction (stack overflow)
+   * integer coords + canvas clamp (codec.Validate rejections)
+   * capture priority: controller > sniff > unpack (Pack never
+     replaces the live object)
+   * renderer replays the real argument list
+   * no codec hooks at all (called directly)
 =========================================================]]
 
-local VERSION = "5.0"
+local VERSION = "5.1"
 local Instance = Instance
 local new = Instance.new
 local Players = game:GetService("Players")
@@ -13,9 +17,6 @@ local RS = game:GetService("ReplicatedStorage")
 local UIS = game:GetService("UserInputService")
 local LP = Players.LocalPlayer
 
---=========================================================
--- 0) THREAD CAPABILITY
---=========================================================
 local _sid = setthreadidentity or setidentity or (syn and syn.set_thread_identity)
 local function elevate() if _sid then pcall(_sid, 8) end end
 local function run(fn, onErr)
@@ -78,9 +79,10 @@ local function newDrawing(cmds)
 end
 
 --=========================================================
--- 2) LIVE DRAWING + REAL RENDERER
+-- 2) LIVE CAPTURE (priority based)
 --=========================================================
-local live, liveSelf, renderFn, renderFnName
+local live, liveSelf, liveArgs, liveArgN, livePrio = nil, nil, nil, nil, 0
+local renderFn, renderFnName
 local learned = { tag = "draft", n = 2 }
 
 local function noteCanvas(d)
@@ -94,46 +96,27 @@ local function isDrawing(v)
 	return type(v) == "table" and type(v.commands) == "table"
 end
 
-local function grab(d, selfArg)
+local function grab(d, selfArg, prio, args, n)
 	if not isDrawing(d) then return end
-	live = d
-	if selfArg ~= nil then liveSelf = selfArg end
+	if prio < livePrio then return end
+	live, liveSelf, liveArgs, liveArgN, livePrio = d, selfArg, args, n, prio
 	noteCanvas(d)
 end
 
 local function hookField(tbl, key, factory)
 	local orig = tbl[key]
 	if type(orig) ~= "function" then return false end
-	local wrapped = factory(orig)
+	local real = orig
+	if clonefunction then
+		local okc, cl = pcall(clonefunction, orig)
+		if okc and type(cl) == "function" then real = cl end
+	end
+	local wrapped = factory(real)
 	if hookfunction then
-		local ok = pcall(function() hookfunction(orig, wrapped) end)
-		if ok then return true end
+		if pcall(hookfunction, orig, wrapped) then return true end
 	end
-	return (pcall(function() tbl[key] = wrapped end))
-end
-
-local function nameHit(k, list)
-	local lk = k:lower()
-	for _, pat in ipairs(list) do if lk:find(pat) then return true end end
+	if pcall(function() tbl[key] = wrapped end) then return true end
 	return false
-end
-
--- hooks on the codec: capture any drawing that passes through
-if codec then
-	for k, v in pairs(codec) do
-		if type(k) == "string" and type(v) == "function" and
-			nameHit(k, { "unpack", "decode", "deserial", "pack", "encode", "serial", "validate", "sanitize", "blank" }) then
-			hookField(codec, k, function(orig)
-				return function(a, b, ...)
-					local res = orig(a, b, ...)
-					if isDrawing(a) then grab(a, codec) end
-					if isDrawing(b) then grab(b, codec) end
-					if isDrawing(res) then grab(res, codec) end
-					return res
-				end
-			end)
-		end
-	end
 end
 
 local function findController()
@@ -148,11 +131,13 @@ local function findController()
 	return nil
 end
 
--- hunt an existing drawing object inside the controller state
+local sniffed = 0
 local function sniff(root, depth)
 	if type(root) ~= "table" then return end
 	for _, v in pairs(root) do
-		if isDrawing(v) then grab(v, root) return end
+		if isDrawing(v) then grab(v, root, 2) return end
+		sniffed = sniffed + 1
+		if sniffed > 3000 then return end
 	end
 	if (depth or 0) < 2 then
 		for _, v in pairs(root) do
@@ -161,29 +146,46 @@ local function sniff(root, depth)
 	end
 end
 
+local function hookController(c)
+	if not c then return end
+	local hits = 0
+	for k, v in pairs(c) do
+		if type(k) == "string" and type(v) == "function" then
+			local lk = k:lower()
+			if lk:find("render") or lk:find("draw") or lk:find("paint") or lk:find("redraw")
+				or lk:find("refresh") or lk:find("update") or lk:find("apply") then
+				if hookField(c, k, function(real)
+					return function(...)
+						local n = select("#", ...)
+						local a = table.pack(...)
+						local drawing, selfArg
+						for i = 1, math.min(n, 4) do
+							if isDrawing(a[i]) then
+								drawing = a[i]
+								selfArg = (i == 1) and c or a[1]
+								break
+							end
+						end
+						if drawing then
+							pcall(grab, drawing, selfArg, 3, a, n)
+							renderFn, renderFnName = real, k
+						end
+						return real(...)
+					end
+				end) then hits = hits + 1 end
+			end
+		end
+	end
+	return hits
+end
+
 local ctrl = findController()
 if ctrl then
 	sniff(ctrl, 0)
-	for k, v in pairs(ctrl) do
-		if type(k) == "string" and type(v) == "function" and
-			nameHit(k, { "render", "draw", "paint", "redraw", "refresh", "update", "apply", "set" }) then
-			hookField(ctrl, k, function(orig)
-				return function(self, d, ...)
-					local drawing, selfArg
-					if isDrawing(self) then drawing, selfArg = self, ctrl
-					elseif isDrawing(d) then drawing, selfArg = d, self end
-					if drawing then
-						grab(drawing, selfArg)
-						renderFn, renderFnName = orig, k
-					end
-					return orig(self, d, ...)
-				end
-			end)
-		end
-	end
+	hookController(ctrl)
 end
 
--- remote listener: learn args + unpack incoming drafts into live
+-- remote listener: learn args, unpack to learn structure (never overrides controller)
 if draft then
 	draft.OnClientEvent:Connect(function(...)
 		elevate()
@@ -191,18 +193,15 @@ if draft then
 		if type(a[1]) == "string" then learned.tag = a[1] end
 		if type(a[2]) == "number" then learned.n = a[2] end
 		local buf = a[3]
-		if typeof(buf) == "buffer" and codec then
-			local up = codec.Unpack or codec.Decode or codec.Deserialize
-			if up then
-				local ok, d = pcall(up, buf)
-				if ok then grab(d, ctrl) end
-			end
+		if typeof(buf) == "buffer" and codec and codec.Unpack then
+			local ok, d = pcall(codec.Unpack, buf)
+			if ok then grab(d, ctrl, 1) end
 		end
 	end)
 end
 
 --=========================================================
--- 3) SCHEMA (cloned from a real stroke)
+-- 3) SCHEMA
 --=========================================================
 local FALLBACK = {
 	kind = "stroke", layer = 1, erase = false,
@@ -216,6 +215,20 @@ local function template()
 	return FALLBACK
 end
 
+local function clampX(x)
+	x = math.floor(x + 0.5)
+	if x < 0 then x = 0 end
+	if x > CANVAS.w - 1 then x = CANVAS.w - 1 end
+	return x
+end
+
+local function clampY(y)
+	y = math.floor(y + 0.5)
+	if y < 0 then y = 0 end
+	if y > CANVAS.h - 1 then y = CANVAS.h - 1 end
+	return y
+end
+
 local function makeStroke(tpl, x1, y, x2, r, g, b, size)
 	local cmd = {}
 	for k, v in pairs(tpl) do
@@ -225,8 +238,10 @@ local function makeStroke(tpl, x1, y, x2, r, g, b, size)
 	end
 	if cmd.erase ~= nil then cmd.erase = false end
 	if cmd.opacity ~= nil then cmd.opacity = 1 end
-	cmd.size = size
-	cmd.length = math.abs(x2 - x1)
+
+	x1, x2, y = clampX(x1), clampX(x2), clampY(y)
+	cmd.size = math.max(1, math.floor(size))
+	cmd.length = math.max(1, x2 - x1)
 
 	if typeof(tpl.color) == "Color3" then
 		cmd.color = Color3.fromRGB(r, g, b)
@@ -245,9 +260,8 @@ local function makeStroke(tpl, x1, y, x2, r, g, b, size)
 		cmd.points = { x1, y, x2, y }
 	end
 
-	if type(tpl.widths) == "table" then
-		local w = tpl.widths[1]
-		if type(w) == "number" then cmd.widths = { w, w } end
+	if type(tpl.widths) == "table" and type(tpl.widths[1]) == "number" then
+		cmd.widths = { tpl.widths[1], tpl.widths[1] }
 	end
 	return cmd
 end
@@ -256,7 +270,7 @@ end
 -- 4) RENDER
 --=========================================================
 local function render(cmds)
-	if not live then return false, "no live drawing" end
+	if not live then return false, "no canvas captured" end
 	elevate()
 
 	if type(live.commands) == "table" then
@@ -268,9 +282,28 @@ local function render(cmds)
 	end
 
 	if renderFn then
-		if pcall(renderFn, liveSelf, live) then return true, renderFnName end
+		local slot
+		local n = liveArgN or 0
+		local a = {}
+		for i = 1, n do
+			a[i] = liveArgs[i]
+			if not slot and isDrawing(liveArgs[i]) then slot = i end
+		end
+		if slot then
+			a[slot] = live
+		else
+			n = n + 1
+			a[n] = live
+		end
+		if pcall(function() return renderFn(table.unpack(a, 1, n)) end) then
+			return true, renderFnName
+		end
 		if pcall(renderFn, live) then return true, renderFnName end
+		if liveSelf then
+			if pcall(renderFn, liveSelf, live) then return true, renderFnName end
+		end
 	end
+
 	if ctrl then
 		for _, n in ipairs({ "Render", "Draw", "Redraw", "Refresh", "Update", "Paint", "ApplyDrawing", "SetDrawing" }) do
 			local f = ctrl[n]
@@ -293,7 +326,7 @@ local function fireRemote(d)
 end
 
 --=========================================================
--- 5) HTTP + PNG
+-- 5) HTTP + PNG  (unchanged internals)
 --=========================================================
 local function urlEncode(s)
 	return (string.gsub(tostring(s), "([^%w%-%._~])", function(c)
@@ -498,9 +531,7 @@ end
 local function pngLooksOk(bytes)
 	if type(bytes) ~= "string" or #bytes < 40 then return false end
 	if string.sub(bytes, 1, 8) ~= "\137PNG\r\n\26\n" then return false end
-	local hasIdat = string.find(bytes, "IDAT", 9, true)
-	local hasIend = string.find(bytes, "IEND", 9, true)
-	return hasIdat ~= nil and hasIend ~= nil
+	return string.find(bytes, "IDAT", 9, true) ~= nil and string.find(bytes, "IEND", 9, true) ~= nil
 end
 
 local function decodePNG(bytes)
@@ -543,21 +574,18 @@ local function decodePNG(bytes)
 	local raw = inflate(table.concat(idat))
 	local stride = W * ch
 	local need = (stride + 1) * H
-
 	if #raw < (stride + 1) then return nil, "no image data" end
 	local partial = #raw < need
 
 	local prev = {}
 	for i = 1, stride do prev[i] = 0 end
-	local rows, p = {}, 1
-	local gotRows = 0
+	local rows, p, gotRows = {}, 1, 0
 
 	for y = 0, H - 1 do
 		if p > #raw then break end
 		local f = string.byte(raw, p) or 0
 		p = p + 1
-		local row = {}
-		local complete = true
+		local row, complete = {}, true
 		for i = 1, stride do
 			local b = string.byte(raw, p + i - 1)
 			if not b then complete = false; b = 0 end
@@ -638,7 +666,6 @@ end
 local function fromURL(url, report)
 	local tries = { { w = 64, h = 48 }, { w = 48, h = 36 }, { w = 96, h = 72 } }
 	local lastErr = "no source answered"
-
 	for t, size in ipairs(tries) do
 		local list = sourcesFor(url, size.w, size.h)
 		for i, u in ipairs(list) do
@@ -709,7 +736,6 @@ local function buildCommands(img, cols, rows, skipWhite)
 				end
 				local x1 = (first + 0.5) * cw
 				local x2 = (gx + 0.5) * cw
-				if x2 - x1 < 0.6 then x2 = x1 + 0.6 end
 				cmds[#cmds + 1] = makeStroke(tpl, x1, y, x2, c[1], c[2], c[3], size)
 				gx = gx + 1
 			end
@@ -743,7 +769,7 @@ end
 local function fit(img, detail, skipWhite)
 	local maxC, maxB = limits()
 	local cols = math.clamp(math.floor(detail), 8, 140)
-	local last
+	local last, reason
 	for _ = 1, 8 do
 		local rows = math.max(2, math.floor(cols * CANVAS.h / CANVAS.w + 0.5))
 		local cmds = buildCommands(img, cols, rows, skipWhite)
@@ -752,11 +778,14 @@ local function fit(img, detail, skipWhite)
 			if packed then
 				last = { cols = cols, rows = rows, cmds = #cmds, bytes = buffer.len(packed) }
 				if #cmds <= maxC and last.bytes <= maxB then return d, packed, last end
+				reason = "over limit"
+			else
+				reason = err
 			end
 		end
 		cols = math.max(8, math.floor(cols * 0.72))
 	end
-	return nil, nil, last
+	return nil, nil, last, reason
 end
 
 --=========================================================
@@ -934,7 +963,6 @@ local cache = { key = nil, img = nil }
 local function getImage()
 	local key = (urlBox.Text or "")
 	if cache.img and cache.key == key then return cache.img end
-
 	local text = key:gsub("%s", "")
 	if #text < 2 then log("Paste a URL first.") return nil end
 	if not text:match("^https?://") then log("Not a valid URL.") return nil end
@@ -949,29 +977,32 @@ end
 
 testBtn.MouseButton1Click:Connect(function()
 	run(function()
-		elevate()
-		if not live then log("No canvas captured. Draw a stroke in-game once.") return end
+		if not live then log("No canvas captured. Draw one stroke in-game.") return end
 		local tpl = template()
 		local s = makeStroke(tpl, CANVAS.w * 0.25, CANVAS.h / 2, CANVAS.w * 0.75, 255, 40, 40, 14)
 		local ok, why = render({ s })
-		log("TEST rendered=" .. tostring(ok) .. " via " .. tostring(why))
+		log("TEST render=" .. tostring(ok) .. " via " .. tostring(why))
 	end, function(e) log("Error: " .. tostring(e)) end)
 end)
 
 refBtn.MouseButton1Click:Connect(function()
 	run(function()
-		elevate()
+		live, liveArgs, liveArgN, livePrio, renderFn = nil, nil, nil, 0, nil
 		ctrl = findController()
-		if ctrl then sniff(ctrl, 0) end
-		log("live=" .. tostring(live ~= nil) .. " ctrl=" .. tostring(ctrl ~= nil))
+		if ctrl then
+			sniff(ctrl, 0)
+			hookController(ctrl)
+		end
+		log("live=" .. tostring(live ~= nil) .. " renderer=" .. tostring(renderFn ~= nil))
 	end, function(e) log("Error: " .. tostring(e)) end)
 end)
 
 dumpBtn.MouseButton1Click:Connect(function()
 	run(function()
-		elevate()
 		log("DUMP -> console")
-		print("[DMP] canvas", CANVAS.w, CANVAS.h, "live", live ~= nil, "ctrl", ctrl ~= nil)
+		local mc, mb = limits()
+		print("[DMP] canvas", CANVAS.w, CANVAS.h, "live", live ~= nil, "prio", livePrio,
+			"renderer", renderFnName, "limits", mc, mb, "slot", learned.n, "tag", learned.tag)
 		if live then
 			local keys = {}
 			for k, v in pairs(live) do keys[#keys + 1] = k .. ":" .. type(v) end
@@ -979,40 +1010,21 @@ dumpBtn.MouseButton1Click:Connect(function()
 			local c1 = live.commands and live.commands[1]
 			if type(c1) == "table" then
 				local ck = {}
-				for k, v in pairs(c1) do
-					ck[#ck + 1] = k .. ":" .. typeof(v)
-				end
+				for k, v in pairs(c1) do ck[#ck + 1] = k .. ":" .. typeof(v) end
 				print("[DMP] cmd keys: " .. table.concat(ck, " "))
 			end
-			print("[DMP] cmd count: " .. tostring(#live.commands))
-		end
-		if ctrl then
-			local fns = {}
-			for k, v in pairs(ctrl) do
-				if type(v) == "function" then fns[#fns + 1] = k end
-			end
-			print("[DMP] ctrl fns: " .. table.concat(fns, " "))
-		end
-		if codec then
-			local fns = {}
-			for k, v in pairs(codec) do
-				if type(v) == "function" then fns[#fns + 1] = k end
-			end
-			print("[DMP] codec fns: " .. table.concat(fns, " "))
-			print("[DMP] MaxCommands", codec.MaxCommands, "MaxBytes", codec.MaxBytes)
 		end
 	end, function(e) log("Error: " .. tostring(e)) end)
 end)
 
 printBtn.MouseButton1Click:Connect(function()
 	run(function()
-		elevate()
 		local img = getImage()
 		if not img then return end
 		local detail = math.clamp(tonumber(detailBox.Text) or 44, 8, 140)
-		local d, packed, info = fit(img, detail, skipWhite)
+		local _, packed, info, reason = fit(img, detail, skipWhite)
 		if not packed then
-			log("Too big. Lower Detail." .. (info and (" last=" .. info.cmds) or ""))
+			log("Fail: " .. tostring(reason) .. (info and (" @" .. info.cmds) or ""))
 			return
 		end
 		log(("cmds=%d bytes=%d grid=%dx%d"):format(info.cmds, info.bytes, info.cols, info.rows))
@@ -1026,26 +1038,24 @@ drawBtn.MouseButton1Click:Connect(function()
 	run(function()
 		local img = getImage()
 		if not img then return end
-		if not live then
-			log("No canvas yet - draw one stroke in-game first.")
-			return
-		end
+		if not live then log("No canvas. Draw one stroke in-game first.") return end
 		local detail = math.clamp(tonumber(detailBox.Text) or 44, 8, 140)
 
-		log("Building strokes...")
+		log("Building...")
 		task.wait(0.05)
-		local d, packed, info = fit(img, detail, skipWhite)
-		if not packed then log("Too big. Lower Detail.") return end
+		local d, packed, info, reason = fit(img, detail, skipWhite)
+		if not packed then
+			log("Fail: " .. tostring(reason))
+			return
+		end
 
-		log("Rendering...")
 		local ok, why = render(d.commands)
 		local fired = fireRemote(d)
-		log(("render=%s(%s) fired=%s cmds=%d bytes=%d"):format(
-			tostring(ok), tostring(why), tostring(fired), info.cmds, info.bytes))
+		log(("render=%s(%s) fired=%s cmds=%d"):format(tostring(ok), tostring(why), tostring(fired), info.cmds))
 	end, function(e) log("Error: " .. tostring(e)) end)
 	busy = false
 end)
 
-print(("[DMP] v%s | canvas %dx%d | live=%s | remote=%s | codec=%s | ctrl=%s | id=%s"):format(
+print(("[DMP] v%s | canvas %dx%d | live=%s | remote=%s | codec=%s | ctrl=%s | limits=%d"):format(
 	VERSION, CANVAS.w, CANVAS.h, tostring(live ~= nil), tostring(draft ~= nil),
-	tostring(codec ~= nil), tostring(ctrl ~= nil), tostring(getidentity and getidentity())))
+	tostring(codec ~= nil), tostring(ctrl ~= nil), (limits())))
