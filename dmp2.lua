@@ -1,33 +1,28 @@
 --[[=========================================================
-  DMP v5.3  |  Draw My Prompt - Image To Canvas
-  Fixes vs v5.2 (found from your console logs + code review):
-   1. PNG decoder: zlib header (2 bytes) was never skipped and
-      the Huffman code-length order table was wrong -> every
-      image decoded as garbage / "(partial)". Rewritten and
-      verified bit-exact against real PNG files.
-   2. "&il" in the image URL made wsrv/weserv return INTERLACED
-      PNGs which the decoder rejects -> removed. Image size now
-      follows the Detail value.
-   3. "cannot access 'Instance' (lacking capability Plugin)":
-      GUI now lives in PlayerGui (no CoreGui capability needed)
-      and every label write is pcall-protected.
-   4. Opacity was forced to 1 (invisible if the game stores
-      100 or 255). It is now copied from your real stroke.
-   5. Packer is auto-discovered (name + calling convention) and
-      LEARNED from the game's own calls; every failure prints
-      the real error text on screen and in the console.
-   6. Strokes copy colour scale / widths from your real stroke.
-  v5.4 (from your v5.3 console):  Pack + send already worked,
-   only the LOCAL render failed ("no renderer"). Now:
-   * every render strategy is tried and its REAL error is shown
-     (hooked Render, Refresh(), Render(), Load(drawing), ...)
-   * template = your best real stroke (prefers a dragged line
-     with widths/length, not a single tap-dot)
-   * only the game's PUBLIC render functions are hooked
-   * PROBE button prints arity + constants of the key functions
+  DMP v5.5  |  Draw My Prompt - Image To Canvas
+  Root cause found in your v5.4 console log:
+    Pack + send already worked (sent=true, 4748b) but every LOCAL
+    render call failed:
+       Refresh()  -> 'ipairs' got nil     (DrawingController:4069)
+       Render()   -> index nil with 'X'   (DrawingViewer:9374)
+       Load(d)    -> index nil with 'Transparent'
+    because the script called the game's functions on the CLASS table
+    (ctrl) instead of the real controller INSTANCE that owns the state.
+  v5.5:
+   * finds the REAL instance (captured from the game's own calls,
+     fallback: getgc scan for the table whose .Data is the drawing)
+   * draws through the game's own API: inst:Append(stroke) per stroke
+     (Append -> Inject -> _flush, seen in your PROBE output)
+   * fallbacks use the instance too: Refresh/Render/Redraw/Load/
+     LoadPicture, then the old exact-call replay
+   * keeps the image aspect ratio (no more stretching to 720x516)
+   * "Clear: ON/OFF" button (default OFF = draws on top, non-destructive)
+   * PROBE now inspects the ORIGINAL functions (not our hook wrappers)
+  PRINT DATA only builds + prints stats (cmds / grid / bytes).
+  It does NOT draw. Use DRAW to draw.
 =========================================================]]
 
-local VERSION = "5.4"
+local VERSION = "5.5"
 local new = Instance.new
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
@@ -119,7 +114,9 @@ if codec and codec.Blank then
 	end
 end
 
-local live, liveSelf, liveArgs, liveArgN, livePrio = nil, nil, nil, nil, 0
+local live, liveArgs, liveArgN, livePrio = nil, nil, nil, 0
+local inst = nil                 -- the REAL controller instance (owns Data / OpStack / ...)
+local originals = {}             -- original (unhooked) controller functions, for PROBE
 local renderFn, renderFnName
 local learned = { tag = "draft", n = 2 }
 
@@ -137,7 +134,7 @@ local function newDrawing(cmds)
 end
 
 --=========================================================
--- 2) LIVE CAPTURE + PACKER LEARNING
+-- 2) LIVE CAPTURE + INSTANCE + PACKER LEARNING
 --=========================================================
 local function noteCanvas(d)
 	if type(d) == "table" then
@@ -147,14 +144,28 @@ local function noteCanvas(d)
 end
 
 local function isDrawing(v)
-	return type(v) == "table" and type(v.commands) == "table"
+	return type(v) == "table" and type(rawget(v, "commands")) == "table"
 end
 
-local function grab(d, selfArg, prio, args, n)
+local function grab(d, prio, args, n)
 	if not isDrawing(d) then return end
 	if prio < livePrio then return end
-	live, liveSelf, liveArgs, liveArgN, livePrio = d, selfArg, args, n, prio
+	live, livePrio = d, prio
+	if args then liveArgs, liveArgN = args, n end
 	noteCanvas(d)
+end
+
+local ctrl -- assigned below
+
+-- a table that owns a drawing in .Data is the controller instance
+local function noteInstance(t)
+	if inst or type(t) ~= "table" or t == ctrl or isDrawing(t) then return end
+	local ok, d = pcall(function() return t.Data end)
+	if ok and isDrawing(d) then
+		inst = t
+		grab(d, 3, nil, 0)
+		print("[DMP] controller instance captured")
+	end
 end
 
 local function hookField(tbl, key, factory)
@@ -165,6 +176,7 @@ local function hookField(tbl, key, factory)
 		local okc, cl = pcall(clonefunction, orig)
 		if okc and type(cl) == "function" then real = cl end
 	end
+	originals[key] = real
 	local wrapped = factory(real)
 	if hookfunction and pcall(hookfunction, orig, wrapped) then return true end
 	return (pcall(function() tbl[key] = wrapped end))
@@ -186,13 +198,28 @@ local sniffed = 0
 local function sniff(root, depth)
 	if type(root) ~= "table" then return end
 	for _, v in pairs(root) do
-		if isDrawing(v) then grab(v, root, 2) return end
+		if isDrawing(v) then grab(v, 2) return end
 		sniffed = sniffed + 1
 		if sniffed > 3000 then return end
 	end
 	if (depth or 0) < 2 then
 		for _, v in pairs(root) do
 			if type(v) == "table" and v ~= root then sniff(v, (depth or 0) + 1) end
+		end
+	end
+end
+
+-- runs inside pcall on every hooked call (never breaks the game)
+local function capture(k, real, ...)
+	local n = select("#", ...)
+	if n == 0 then return end
+	if not inst then noteInstance((...)) end
+	for i = 1, math.min(n, 4) do
+		local v = select(i, ...)
+		if isDrawing(v) then
+			grab(v, 3, table.pack(...), n)
+			renderFn, renderFnName = real, k
+			return
 		end
 	end
 end
@@ -209,15 +236,7 @@ local function hookController(c)
 				or lk:find("redraw") or lk:find("refresh") then
 				if hookField(c, k, function(real)
 					return function(...)
-						local n = select("#", ...)
-						local a = table.pack(...)
-						for i = 1, math.min(n, 4) do
-							if isDrawing(a[i]) then
-								pcall(grab, a[i], (i == 1) and c or a[1], 3, a, n)
-								renderFn, renderFnName = real, k
-								break
-							end
-						end
+						pcall(capture, k, real, ...)
 						return real(...)
 					end
 				end) then
@@ -228,6 +247,32 @@ local function hookController(c)
 		end
 	end
 	return hits
+end
+
+-- fallback: find the instance by scanning memory (needs getgc)
+local function findInstanceGC()
+	if inst then return inst end
+	if type(getgc) ~= "function" then return nil end
+	local ok, list = pcall(getgc, true)
+	if not ok or type(list) ~= "table" then return nil end
+	local pick
+	for i = 1, #list do
+		local t = list[i]
+		if type(t) == "table" and t ~= ctrl then
+			local d = rawget(t, "Data")
+			if isDrawing(d) and (rawget(t, "OpStack") ~= nil or rawget(t, "RedoStack") ~= nil) then
+				pick = t
+				if live == nil or d == live then break end
+			end
+		end
+		if i % 5000 == 0 then task.wait() end
+	end
+	if pick then
+		inst = pick
+		grab(rawget(pick, "Data"), 3, nil, 0)
+		print("[DMP] controller instance found via getgc")
+	end
+	return inst
 end
 
 -- learn the packer by watching the game call its own codec
@@ -261,7 +306,7 @@ local function hookCodec()
 	end
 end
 
-local ctrl = findController()
+ctrl = findController()
 if ctrl then
 	sniff(ctrl, 0)
 	hookController(ctrl)
@@ -276,9 +321,18 @@ if draft then
 		local buf = a[3]
 		if typeof(buf) == "buffer" and codec and codec.Unpack then
 			local ok, d = pcall(codec.Unpack, buf)
-			if ok then grab(d, ctrl, 1) end
+			if ok then grab(d, 1) end
 		end
 	end)
+end
+
+-- the drawing the game really edits (inst.Data when known)
+local function target()
+	if inst then
+		local ok, d = pcall(function() return inst.Data end)
+		if ok and isDrawing(d) then return d end
+	end
+	return live
 end
 
 --=========================================================
@@ -319,8 +373,9 @@ end
 -- best real stroke on the canvas (a dragged line beats a tap-dot)
 local function template()
 	local best, bs = nil, 0
-	if live and type(live.commands) == "table" then
-		for i, c in ipairs(live.commands) do
+	local tgt = target()
+	if tgt and type(tgt.commands) == "table" then
+		for i, c in ipairs(tgt.commands) do
 			local s = scoreCmd(c)
 			if s >= bs and s > 0 then best, bs = c, s end
 			if i > 400 then break end
@@ -465,14 +520,22 @@ local function tryPack(d)
 	return nil, lastPackErr
 end
 
-local function setCommands(cmds)
-	if type(live.commands) == "table" then
-		local t = live.commands
-		for i = #t, 1, -1 do t[i] = nil end
-		for i = 1, #cmds do t[i] = cmds[i] end
+local function setCommands(t, cmds)
+	if type(t.commands) == "table" then
+		local c = t.commands
+		for i = #c, 1, -1 do c[i] = nil end
+		for i = 1, #cmds do c[i] = cmds[i] end
 	else
-		live.commands = cmds
+		t.commands = cmds
 	end
+end
+
+local function snapshot(t)
+	local c = {}
+	if t and type(t.commands) == "table" then
+		for i, v in ipairs(t.commands) do c[i] = v end
+	end
+	return c
 end
 
 local function shortErr(e)
@@ -481,55 +544,113 @@ local function shortErr(e)
 	return string.sub(e, 1, 60)
 end
 
-local function render(cmds)
-	if not live then return false, "no canvas captured" end
-	setCommands(cmds)
+-- a method of the instance/class, or nil
+local function method(obj, name)
+	if obj == nil then return nil end
+	local ok, f = pcall(function() return obj[name] end)
+	if ok and type(f) == "function" then return f end
+	return nil
+end
 
-	local okAny, rep = false, {}
-	local function attempt(name, fn)
-		local ok, err = pcall(fn)
-		if ok then
-			okAny = true
-			rep[#rep + 1] = name .. ":ok"
+-- ask the game to redraw from its state (uses the REAL instance)
+local function refreshView(obj, tgt, rep)
+	for _, nm in ipairs({ "Refresh", "Render", "Redraw" }) do
+		local f = method(obj, nm)
+		if f then
+			local ok1, e1 = pcall(f, obj)
+			if ok1 then rep[#rep + 1] = nm .. "():ok" return true end
+			rep[#rep + 1] = nm .. "():" .. shortErr(e1)
+			local ok2, e2 = pcall(f, obj, tgt)
+			if ok2 then rep[#rep + 1] = nm .. "(d):ok" return true end
+			rep[#rep + 1] = nm .. "(d):" .. shortErr(e2)
+		end
+	end
+	return false
+end
+
+-- returns ok, report, viaApi
+local function render(cmds, buf, clearFirst)
+	if not inst then findInstanceGC() end
+	local tgt = target()
+	if not tgt then return false, "no canvas captured (draw ONE stroke, then RE-HOOK)", false end
+
+	local obj = inst or ctrl
+	local orig = snapshot(tgt)
+	local rep, okAny, viaApi = {}, false, false
+
+	if not inst then rep[#rep + 1] = "WARN no instance (draw 1 stroke, RE-HOOK)" end
+
+	-- A) the game's own API: inst:Append(stroke) = Inject + _flush
+	local app = inst and method(inst, "Append")
+	if app then
+		if clearFirst then
+			setCommands(tgt, {})
+			refreshView(inst, tgt, {})
+		end
+		local done, firstErr = 0, nil
+		for i, c in ipairs(cmds) do
+			local ok, err = pcall(app, inst, c)
+			if ok then
+				done = done + 1
+			else
+				firstErr = err
+				break
+			end
+			if i % 25 == 0 then task.wait() end
+		end
+		if done == #cmds then
+			okAny, viaApi = true, true
+			rep[#rep + 1] = "Append:ok(" .. done .. ")"
 		else
-			rep[#rep + 1] = name .. ":" .. shortErr(err)
-			print("[DMP] render " .. name .. " ERROR: " .. tostring(err))
+			rep[#rep + 1] = "Append:" .. shortErr(firstErr) .. " (" .. done .. "/" .. #cmds .. ")"
+			setCommands(tgt, orig)
 		end
 	end
 
-	-- 1) the exact call the game itself made (same arguments, our drawing)
-	if renderFn then
-		local slot, n = nil, liveArgN or 0
-		local a = {}
-		for i = 1, n do
-			a[i] = liveArgs[i]
-			if not slot and isDrawing(liveArgs[i]) then slot = i end
-		end
-		if slot then
-			a[slot] = live
-		else
-			n = n + 1
-			a[n] = live
-		end
-		attempt("hook:" .. tostring(renderFnName), function() return renderFn(table.unpack(a, 1, n)) end)
-	end
+	-- B) put the strokes in the state, then ask the game to redraw
+	if not okAny then
+		local merged = clearFirst and {} or snapshot(tgt)
+		for _, c in ipairs(cmds) do merged[#merged + 1] = c end
+		setCommands(tgt, merged)
 
-	-- 2) the controller's own public functions
-	if ctrl then
-		for _, nm in ipairs({ "Refresh", "Render", "Redraw" }) do
-			local f = ctrl[nm]
-			if type(f) == "function" then
-				attempt(nm .. "()", function() return f(ctrl) end)
-				attempt(nm .. "(d)", function() return f(ctrl, live) end)
+		okAny = refreshView(obj, tgt, rep)
+
+		if not okAny then
+			local f = method(obj, "Load")
+			if f then
+				local ok3, e3 = pcall(f, obj, tgt)
+				if ok3 then okAny = true rep[#rep + 1] = "Load(d):ok"
+				else rep[#rep + 1] = "Load(d):" .. shortErr(e3) end
 			end
 		end
-		if type(ctrl.Load) == "function" then
-			attempt("Load(d)", function() return ctrl.Load(ctrl, live) end)
+
+		if not okAny and buf then
+			local f = method(obj, "LoadPicture")
+			if f then
+				local ok4, e4 = pcall(f, obj, buf)
+				if ok4 then okAny = true rep[#rep + 1] = "LoadPicture:ok"
+				else rep[#rep + 1] = "LoadPicture:" .. shortErr(e4) end
+			end
 		end
+
+		-- C) replay the exact call the game itself made
+		if not okAny and renderFn and liveArgs then
+			local slot, n = nil, liveArgN or 0
+			local a = {}
+			for i = 1, n do
+				a[i] = liveArgs[i]
+				if not slot and isDrawing(liveArgs[i]) then slot = i end
+			end
+			if slot then a[slot] = tgt else n = n + 1 a[n] = tgt end
+			local ok5, e5 = pcall(renderFn, table.unpack(a, 1, n))
+			if ok5 then okAny = true rep[#rep + 1] = "replay:" .. tostring(renderFnName) .. ":ok"
+			else rep[#rep + 1] = "replay:" .. shortErr(e5) end
+		end
+
+		if not okAny then setCommands(tgt, orig) end
 	end
 
-	if #rep == 0 then return false, "no renderer found" end
-	return okAny, table.concat(rep, " ; ")
+	return okAny, table.concat(rep, " ; "), viaApi
 end
 
 local function fireBuf(buf)
@@ -923,7 +1044,7 @@ local function fromURL(url, w0, report)
 end
 
 --=========================================================
--- 7) STROKES FROM PIXELS
+-- 7) STROKES FROM PIXELS (keeps the image aspect ratio)
 --=========================================================
 local function quant(v)
 	local q = math.floor(v / 64) * 64 + 32
@@ -932,9 +1053,22 @@ local function quant(v)
 	return q
 end
 
+-- the image is fitted inside the canvas and centered (no stretching)
+local function region(img)
+	local s = math.min(CANVAS.w / img.w, CANVAS.h / img.h)
+	local rw, rh = img.w * s, img.h * s
+	return (CANVAS.w - rw) / 2, (CANVAS.h - rh) / 2, rw, rh
+end
+
+local function rowsFor(img, cols)
+	local _, _, rw, rh = region(img)
+	return math.max(2, math.floor(cols * rh / rw + 0.5))
+end
+
 local function buildCommands(img, cols, rows, skipWhite)
 	local tpl = template()
-	local cw, chh = CANVAS.w / cols, CANVAS.h / rows
+	local ox, oy, rw, rh = region(img)
+	local cw, chh = rw / cols, rh / rows
 	local size = math.max(1, chh * 1.05)
 	local cmds = {}
 	for gy = 0, rows - 1 do
@@ -952,7 +1086,7 @@ local function buildCommands(img, cols, rows, skipWhite)
 			end
 			line[gx] = keep and { r, g, b } or false
 		end
-		local y = (gy + 0.5) * chh
+		local y = oy + (gy + 0.5) * chh
 		local gx = 0
 		while gx < cols do
 			local c = line[gx]
@@ -968,7 +1102,8 @@ local function buildCommands(img, cols, rows, skipWhite)
 						break
 					end
 				end
-				cmds[#cmds + 1] = makeStroke(tpl, (first + 0.5) * cw, y, (gx + 0.5) * cw, c[1], c[2], c[3], size)
+				cmds[#cmds + 1] = makeStroke(tpl, ox + (first + 0.5) * cw, y,
+					ox + (gx + 0.5) * cw, c[1], c[2], c[3], size)
 				gx = gx + 1
 			end
 		end
@@ -991,7 +1126,7 @@ local function fit(img, detail, skipWhite)
 	local cols = math.clamp(math.floor(detail), 8, 140)
 	local last, reason
 	for _ = 1, 8 do
-		local rows = math.max(2, math.floor(cols * CANVAS.h / CANVAS.w + 0.5))
+		local rows = rowsFor(img, cols)
 		local cmds = buildCommands(img, cols, rows, skipWhite)
 		if #cmds > 0 then
 			last = { cols = cols, rows = rows, cmds = #cmds }
@@ -1104,7 +1239,7 @@ new("UICorner", urlBox).CornerRadius = UDim.new(0, 6)
 new("UIPadding", urlBox).PaddingLeft = UDim.new(0, 8)
 
 local detailBox = new("TextBox")
-detailBox.Size = UDim2.fromOffset(58, 26)
+detailBox.Size = UDim2.fromOffset(46, 26)
 detailBox.Position = UDim2.new(0, 10, 0, 74)
 detailBox.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
 detailBox.BorderSizePixel = 0
@@ -1116,19 +1251,37 @@ detailBox.Parent = main
 new("UICorner", detailBox).CornerRadius = UDim.new(0, 6)
 
 local dLbl = new("TextLabel")
-dLbl.Size = UDim2.fromOffset(116, 26)
-dLbl.Position = UDim2.new(0, 74, 0, 74)
+dLbl.Size = UDim2.fromOffset(40, 26)
+dLbl.Position = UDim2.new(0, 60, 0, 74)
 dLbl.BackgroundTransparency = 1
-dLbl.Text = "Detail (columns)"
+dLbl.Text = "Detail"
 dLbl.TextColor3 = Color3.fromRGB(150, 150, 165)
 dLbl.Font = Enum.Font.Gotham
 dLbl.TextSize = 11
 dLbl.TextXAlignment = Enum.TextXAlignment.Left
 dLbl.Parent = main
 
+local clearBtn = new("TextButton")
+clearBtn.Size = UDim2.fromOffset(82, 26)
+clearBtn.Position = UDim2.new(0, 104, 0, 74)
+clearBtn.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
+clearBtn.BorderSizePixel = 0
+clearBtn.Text = "Clear: OFF"
+clearBtn.TextColor3 = Color3.fromRGB(160, 160, 175)
+clearBtn.Font = Enum.Font.Gotham
+clearBtn.TextSize = 11
+clearBtn.Parent = main
+new("UICorner", clearBtn).CornerRadius = UDim.new(0, 6)
+local clearFirst = false
+clearBtn.MouseButton1Click:Connect(function()
+	clearFirst = not clearFirst
+	clearBtn.Text = "Clear: " .. (clearFirst and "ON" or "OFF")
+	clearBtn.TextColor3 = clearFirst and Color3.fromRGB(240, 170, 120) or Color3.fromRGB(160, 160, 175)
+end)
+
 local skipBtn = new("TextButton")
-skipBtn.Size = UDim2.fromOffset(96, 26)
-skipBtn.Position = UDim2.new(1, -106, 0, 74)
+skipBtn.Size = UDim2.fromOffset(104, 26)
+skipBtn.Position = UDim2.new(1, -114, 0, 74)
 skipBtn.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
 skipBtn.BorderSizePixel = 0
 skipBtn.Text = "Skip white: ON"
@@ -1171,7 +1324,7 @@ logLbl.Size = UDim2.new(1, -20, 0, 114)
 logLbl.Position = UDim2.new(0, 10, 0, 176)
 logLbl.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
 logLbl.BorderSizePixel = 0
-logLbl.Text = "Ready. 1) draw ONE stroke in the game  2) paste URL  3) DRAW"
+logLbl.Text = "Ready. 1) draw ONE stroke in the game  2) RE-HOOK  3) paste URL  4) DRAW"
 logLbl.TextColor3 = Color3.fromRGB(160, 200, 255)
 logLbl.Font = Enum.Font.Code
 logLbl.TextSize = 10
@@ -1208,8 +1361,8 @@ local function getImage()
 end
 
 local function needCanvas()
-	if live then return true end
-	log("No canvas captured. Draw ONE stroke with the in-game pencil, wait 2s, then press RE-HOOK / DRAW.")
+	if target() then return true end
+	log("No canvas captured. Draw ONE stroke with the in-game pencil, wait 2s, then press RE-HOOK.")
 	return false
 end
 
@@ -1217,8 +1370,8 @@ testBtn.MouseButton1Click:Connect(function()
 	spawnSafe(function()
 		if not needCanvas() then return end
 		local s = makeStroke(template(), CANVAS.w * 0.25, CANVAS.h / 2, CANVAS.w * 0.75, 255, 40, 40, 14)
-		local ok, why = render({ s })
-		log(("TEST render=%s | %s"):format(tostring(ok), tostring(why)))
+		local ok, why, viaApi = render({ s }, nil, false)
+		log(("TEST render=%s api=%s | %s"):format(tostring(ok), tostring(viaApi), tostring(why)))
 	end)
 end)
 
@@ -1230,8 +1383,9 @@ refBtn.MouseButton1Click:Connect(function()
 			hookController(ctrl)
 		end
 		hookCodec()
-		log(("live=%s renderer=%s packer=%s"):format(tostring(live ~= nil),
-			tostring(renderFnName), tostring(packer.name)))
+		if not inst then findInstanceGC() end
+		log(("live=%s instance=%s renderer=%s packer=%s"):format(tostring(live ~= nil),
+			tostring(inst ~= nil), tostring(renderFnName), tostring(packer.name)))
 	end)
 end)
 
@@ -1256,17 +1410,27 @@ dumpBtn.MouseButton1Click:Connect(function()
 	spawnSafe(function()
 		log("DUMP -> console")
 		local mc, mb = limits()
-		print("[DMP] live", live ~= nil, "prio", livePrio, "renderer", renderFnName,
+		print("[DMP] live", live ~= nil, "prio", livePrio, "instance", inst ~= nil, "renderer", renderFnName,
 			"limits", mc, mb, "slot", learned.n, "tag", learned.tag,
 			"identity", getidentity and getidentity() or "n/a")
 		if codec then print("[DMP] codec fns: " .. table.concat(listFns(codec), " ")) end
 		if ctrl then print("[DMP] ctrl fns: " .. table.concat(listFns(ctrl), " ")) end
+		if inst then
+			local keys = {}
+			for k in pairs(inst) do
+				if type(k) == "string" then keys[#keys + 1] = k end
+			end
+			table.sort(keys)
+			print("[DMP] instance keys: " .. table.concat(keys, " "))
+			print("[DMP] instance.Data == live:", rawget(inst, "Data") == live)
+		end
 		print("[DMP] learned packer:", packer.name, "self", packer.self, "extra", #packer.extra)
 		local tpl = template()
 		print("[DMP] template stroke: " .. describe(tpl))
-		if live then
-			print("[DMP] live canvas: " .. describe({ v = live.v, width = live.width, height = live.height,
-				commands = #live.commands }))
+		local tgt = target()
+		if tgt then
+			print("[DMP] live canvas: " .. describe({ v = tgt.v, width = tgt.width, height = tgt.height,
+				commands = #tgt.commands }))
 		end
 		local probe = newDrawing({ makeStroke(tpl, 10, 10, 40, 255, 0, 0, 6) })
 		if codec and codec.Validate then
@@ -1308,17 +1472,19 @@ probeBtn.MouseButton1Click:Connect(function()
 		if ctrl then
 			for _, n in ipairs({ "Render", "Refresh", "Load", "LoadPicture", "Append", "Inject", "Line",
 				"Action", "Pack", "PackData", "Serialize", "Clear", "HistoryCount", "GetStats" }) do
-				probeFn("ctrl." .. n, ctrl[n])
+				-- originals[n] = the real function; ctrl[n] may be our hook wrapper
+				probeFn("ctrl." .. n, originals[n] or ctrl[n])
 			end
 		end
 		if codec then
 			for _, n in ipairs({ "Pack", "Plain", "Validate", "Blank" }) do
-				probeFn("codec." .. n, codec[n])
+				probeFn("codec." .. n, originals[n] or codec[n])
 			end
 		end
-		if live and type(live.commands) == "table" then
+		local tgt = target()
+		if tgt and type(tgt.commands) == "table" then
 			local kinds = {}
-			for _, c in ipairs(live.commands) do
+			for _, c in ipairs(tgt.commands) do
 				local k = tostring(c.kind)
 				kinds[k] = (kinds[k] or 0) + 1
 			end
@@ -1337,8 +1503,8 @@ printBtn.MouseButton1Click:Connect(function()
 		local detail = math.clamp(tonumber(detailBox.Text) or 44, 8, 140)
 		local _, buf, info, reason = fit(img, detail, skipWhite)
 		if not info then log("Fail: empty (try Skip white: OFF)") return end
-		log(("cmds=%d grid=%dx%d buf=%s%s"):format(info.cmds, info.cols, info.rows,
-			buf and tostring(info.bytes) or "none", reason and (" (" .. tostring(reason) .. ")") or ""))
+		log(("(stats only, press DRAW to draw) cmds=%d grid=%dx%d buf=%s%s"):format(info.cmds, info.cols,
+			info.rows, buf and tostring(info.bytes) or "none", reason and (" (" .. tostring(reason) .. ")") or ""))
 	end)
 end)
 
@@ -1363,20 +1529,22 @@ drawBtn.MouseButton1Click:Connect(function()
 				if okV and a == false then print("[DMP] Validate says:", a, b) end
 			end
 
-			-- 1) show it on the canvas first, 2) then send it
-			local okR, why = render(d.commands)
-			local fired = fireBuf(buf)
+			-- 1) draw locally through the game's own controller
+			local okR, why, viaApi = render(d.commands, buf, clearFirst)
+			-- 2) if the game did not take the strokes itself, also send the packed drawing
+			local fired = false
+			if not viaApi then fired = fireBuf(buf) end
 			local packTxt = buf and tostring(info.bytes) .. "b"
 				or ("PACK FAILED: " .. tostring(reason))
-			log(("render=%s sent=%s cmds=%d %s | %s"):format(
-				tostring(okR), tostring(fired), info.cmds, packTxt, tostring(why)))
+			log(("render=%s api=%s sent=%s cmds=%d %s | %s"):format(
+				tostring(okR), tostring(viaApi), tostring(fired), info.cmds, packTxt, tostring(why)))
 		end)
 		busy = false
 		if not ok then error(err, 0) end
 	end)
 end)
 
-print(("[DMP] v%s | canvas %dx%d | live=%s | remote=%s | codec=%s | ctrl=%s | packer=%s | limits=%d"):format(
-	VERSION, CANVAS.w, CANVAS.h, tostring(live ~= nil), tostring(draft ~= nil),
+print(("[DMP] v%s | canvas %dx%d | live=%s | instance=%s | remote=%s | codec=%s | ctrl=%s | packer=%s | limits=%d"):format(
+	VERSION, CANVAS.w, CANVAS.h, tostring(live ~= nil), tostring(inst ~= nil), tostring(draft ~= nil),
 	tostring(codec ~= nil), tostring(ctrl ~= nil), tostring(packer.name), (limits())))
 if codec then print("[DMP] codec fns: " .. table.concat(listFns(codec), " ")) end
