@@ -1,4 +1,4 @@
--- DMP v11 - everything logged, errors shown on screen
+-- DMP v12 — قائمة احترافية، لا شيء يظهر تلقائياً
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local VIM = game:GetService("VirtualInputManager")
@@ -6,691 +6,697 @@ local AS = game:GetService("AssetService")
 local cam = workspace.CurrentCamera
 local plr = Players.LocalPlayer
 
--- ===== visible logger =====
-local logGui = Instance.new("ScreenGui")
-logGui.IgnoreGuiInset = true
-logGui.DisplayOrder = 99999
-
-local hud
-do
-	local ok = pcall(function() hud = gethui() end)
-	if (not ok) or (not hud) then hud = plr:WaitForChild("PlayerGui") end
-end
-logGui.Parent = hud
-
-local logLabel = Instance.new("TextLabel")
-logLabel.Size = UDim2.new(1, -20, 0, 40)
-logLabel.Position = UDim2.fromOffset(10, 8)
-logLabel.BackgroundTransparency = 0.3
-logLabel.BackgroundColor3 = Color3.new(0, 0, 0)
-logLabel.TextColor3 = Color3.new(0, 1, 0.45)
-logLabel.Font = Enum.Font.Code
-logLabel.TextSize = 11
-logLabel.TextWrapped = true
-logLabel.TextXAlignment = Enum.TextXAlignment.Left
-logLabel.TextYAlignment = Enum.TextYAlignment.Top
-logLabel.Parent = logGui
-
-local function log(msg)
-	local t = tostring(msg)
-	print("[DMP]", t)
-	pcall(function()
-		logLabel.Text = logLabel.Text .. "\n" .. t
-	end)
-end
-
-local function say(msg)
-	log(msg)
-end
-
--- ===== main wrapped so errors are visible =====
-local ok, err = pcall(function()
-
-log("boot ok")
-
 local CFG = {
-	thresh = 0.55,
-	delay = 0.011,
-	maxPts = 2600,
-	mode = "Print",
-	input = (UIS.TouchEnabled and not UIS.KeyboardEnabled) and "Touch" or "Mouse",
+    thresh = 0.55,
+    delay = 0.011,
+    maxPts = 2600,
+    mode = "Print",
+    input = (UIS.TouchEnabled and not UIS.KeyboardEnabled) and "Touch" or "Mouse"
 }
 
 local vp = cam.ViewportSize
-local rect = {
-	x = math.max(10, math.floor(vp.X / 2) - 300),
-	y = math.max(90, math.floor(vp.Y / 2) - 180),
-	w = 600,
-	h = 360,
-}
-log(("viewport %dx%d"):format(vp.X, vp.Y))
-
+local rect = nil
 local grayFull, srcW, srcH, gray, maskW, maskH
 local running, stopReq = false, false
 
--- ===== UI =====
+local hud
+do
+    local ok = pcall(function() hud = gethui() end)
+    if (not ok) or (not hud) then hud = plr:WaitForChild("PlayerGui") end
+end
+
+local function mk(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+
+-- ==================== القائمة ====================
 local gui = Instance.new("ScreenGui")
 gui.ResetOnSpawn = false
 gui.IgnoreGuiInset = true
 gui.DisplayOrder = 9999
 gui.Parent = hud
 
-local function mk(class, props, parent)
-	local o = Instance.new(class)
-	for k, v in pairs(props) do o[k] = v end
-	o.Parent = parent
-	return o
-end
-
 local panel = mk("Frame", {
-	Size = UDim2.fromOffset(292, 216),
-	Position = UDim2.new(1, -304, 0, 58),
-	BackgroundColor3 = Color3.fromRGB(20, 20, 28),
-	BorderSizePixel = 0,
+    Size = UDim2.fromOffset(300, 224),
+    Position = UDim2.new(1, -310, 0, 8),
+    BackgroundColor3 = Color3.fromRGB(20, 20, 28),
+    BorderSizePixel = 0,
+    ClipsDescendants = true,
 }, gui)
-mk("UICorner", { CornerRadius = UDim.new(0, 10) }, panel)
+mk("UICorner", { CornerRadius = UDim.new(0, 12) }, panel)
 
+-- شريط العنوان
 local bar = mk("Frame", {
-	Size = UDim2.new(1, 0, 0, 28),
-	BackgroundColor3 = Color3.fromRGB(34, 34, 46),
-	BorderSizePixel = 0,
+    Size = UDim2.new(1, 0, 0, 34),
+    BackgroundColor3 = Color3.fromRGB(34, 34, 48),
+    BorderSizePixel = 0,
+    Active = true,
 }, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 10) }, bar)
+mk("UICorner", { CornerRadius = UDim.new(0, 12) }, bar)
 mk("TextLabel", {
-	Size = UDim2.new(1, -60, 1, 0),
-	Position = UDim2.fromOffset(10, 0),
-	BackgroundTransparency = 1,
-	Text = "DMP v11",
-	TextColor3 = Color3.fromRGB(210, 210, 255),
-	Font = Enum.Font.GothamBold,
-	TextSize = 13,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	Parent = bar,
+    Size = UDim2.fromOffset(170, 34),
+    Position = UDim2.fromOffset(10, 0),
+    BackgroundTransparency = 1,
+    Text = "Draw My Prompt",
+    TextColor3 = Color3.fromRGB(120, 220, 255),
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Parent = bar,
 })
+
+local gearBtn = mk("TextButton", {
+    Size = UDim2.fromOffset(28, 24),
+    Position = UDim2.new(1, -62, 0, 5),
+    BackgroundColor3 = Color3.fromRGB(60, 60, 85),
+    Text = "=",
+    TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+    Parent = bar,
+})
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, gearBtn)
+
 local closeBtn = mk("TextButton", {
-	Size = UDim2.fromOffset(26, 20),
-	Position = UDim2.new(1, -32, 0, 4),
-	BackgroundColor3 = Color3.fromRGB(70, 60, 90),
-	Text = "X",
-	TextColor3 = Color3.new(1, 1, 1),
-	Font = Enum.Font.GothamBold,
-	TextSize = 12,
-	Parent = bar,
+    Size = UDim2.fromOffset(28, 24),
+    Position = UDim2.new(1, -32, 0, 5),
+    BackgroundColor3 = Color3.fromRGB(150, 50, 50),
+    Text = "X",
+    TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+    Parent = bar,
 })
-mk("UICorner", { CornerRadius = UDim.new(0, 5) }, closeBtn)
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, closeBtn)
 
--- url row
-local urlBox = mk("TextBox", {
-	Size = UDim2.new(1, -50, 0, 28),
-	Position = UDim2.fromOffset(8, 34),
-	BackgroundColor3 = Color3.fromRGB(12, 12, 18),
-	BorderSizePixel = 0,
-	Text = "",
-	TextColor3 = Color3.new(1, 1, 1),
-	Font = Enum.Font.Gotham,
-	TextSize = 11,
-	PlaceholderText = "رابط الصورة",
-	ClearTextOnFocus = false,
-	Parent = panel,
-})
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, urlBox)
-local pasteBtn = mk("TextButton", {
-	Size = UDim2.fromOffset(38, 28),
-	Position = UDim2.new(1, -44, 0, 34),
-	BackgroundColor3 = Color3.fromRGB(60, 60, 90),
-	Text = "لصق",
-	TextColor3 = Color3.new(1, 1, 1),
-	Font = Enum.Font.GothamBold,
-	TextSize = 11,
-	Parent = panel,
-})
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, pasteBtn)
-
--- progress / status
+-- سطر الحالة
 local status = mk("TextLabel", {
-	Size = UDim2.new(1, -16, 0, 26),
-	Position = UDim2.fromOffset(8, 66),
-	BackgroundColor3 = Color3.fromRGB(12, 12, 18),
-	BorderSizePixel = 0,
-	Text = "ضع الإطار الأخضر فوق اللوحة",
-	TextColor3 = Color3.fromRGB(150, 255, 150),
-	Font = Enum.Font.Gotham,
-	TextSize = 11,
-	TextWrapped = true,
-	Parent = panel,
+    Size = UDim2.new(1, -16, 0, 24),
+    Position = UDim2.fromOffset(8, 38),
+    BackgroundColor3 = Color3.fromRGB(12, 12, 18),
+    BorderSizePixel = 0,
+    Text = "الصق رابط واضغط اطبع",
+    TextColor3 = Color3.fromRGB(150, 255, 150),
+    Font = Enum.Font.Gotham,
+    TextSize = 11,
+    TextWrapped = true,
+    TextXAlignment = Enum.TextXAlignment.Center,
+    Parent = panel,
 })
 mk("UICorner", { CornerRadius = UDim.new(0, 6) }, status)
 
-local function usay(t)
-	status.Text = t
-	log(t)
+local function say(t, c)
+    status.Text = t
+    status.TextColor3 = c or Color3.fromRGB(150, 255, 150)
 end
 
--- print button
+-- مربع الرابط + لصق
+local urlBox = mk("TextBox", {
+    Size = UDim2.new(1, -50, 0, 32),
+    Position = UDim2.fromOffset(8, 66),
+    BackgroundColor3 = Color3.fromRGB(12, 12, 18),
+    BorderSizePixel = 0,
+    Text = "",
+    TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.Gotham,
+    TextSize = 11,
+    PlaceholderText = "رابط الصورة من جوجل...",
+    ClearTextOnFocus = false,
+    Parent = panel,
+})
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, urlBox)
+
+local pasteBtn = mk("TextButton", {
+    Size = UDim2.fromOffset(42, 32),
+    Position = UDim2.new(1, -50, 0, 66),
+    BackgroundColor3 = Color3.fromRGB(60, 60, 95),
+    Text = "لصق",
+    TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    Parent = panel,
+})
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, pasteBtn)
+
+-- زر اطبع الكبير
 local printBtn = mk("TextButton", {
-	Size = UDim2.new(1, -16, 0, 40),
-	Position = UDim2.fromOffset(8, 96),
-	BackgroundColor3 = Color3.fromRGB(30, 130, 65),
-	Text = "اطبع",
-	TextColor3 = Color3.new(1, 1, 1),
-	Font = Enum.Font.GothamBold,
-	TextSize = 16,
-	Parent = panel,
+    Size = UDim2.new(1, -16, 0, 44),
+    Position = UDim2.fromOffset(8, 102),
+    BackgroundColor3 = Color3.fromRGB(30, 150, 70),
+    Text = "🖨 اطبع الصورة",
+    TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.GothamBold,
+    TextSize = 17,
+    Parent = panel,
 })
-mk("UICorner", { CornerRadius = UDim.new(0, 8) }, printBtn)
+mk("UICorner", { CornerRadius = UDim.new(0, 10) }, printBtn)
 
-local function smallBtn(t, x, w, col)
-	local b = mk("TextButton", {
-		Size = UDim2.fromOffset(w, 28),
-		Position = UDim2.fromOffset(x, 140),
-		BackgroundColor3 = col,
-		Text = t,
-		TextColor3 = Color3.new(1, 1, 1),
-		Font = Enum.Font.GothamBold,
-		TextSize = 12,
-		Parent = panel,
-	})
-	mk("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
-	return b
+-- صف الأزرار
+local function rowBtn(t, x, y, w, col)
+    local b = mk("TextButton", {
+        Size = UDim2.fromOffset(w, 36),
+        Position = UDim2.fromOffset(x, y),
+        BackgroundColor3 = col,
+        Text = t,
+        TextColor3 = Color3.new(1, 1, 1),
+        Font = Enum.Font.GothamBold,
+        TextSize = 13,
+        Parent = panel,
+    })
+    mk("UICorner", { CornerRadius = UDim.new(0, 8) }, b)
+    return b
 end
-local autoBtn = smallBtn("تلقائي", 8, 90, Color3.fromRGB(40, 95, 120))
-local stopBtn = smallBtn("ايقاف", 102, 82, Color3.fromRGB(140, 40, 40))
-local testBtn = smallBtn("اختبار", 188, 96, Color3.fromRGB(70, 60, 130))
 
-local adv = mk("Frame", {
-	Size = UDim2.new(1, -16, 0, 44),
-	Position = UDim2.fromOffset(8, 172),
-	BackgroundTransparency = 1,
-	Visible = false,
-	Parent = panel,
-})
-local modeBtn = mk("TextButton", {
-	Size = UDim2.fromOffset(134, 26),
-	Position = UDim2.fromOffset(0, 0),
-	BackgroundColor3 = Color3.fromRGB(80, 60, 130),
-	Text = "الوضع: طبع",
-	TextColor3 = Color3.new(1, 1, 1),
-	Font = Enum.Font.GothamBold,
-	TextSize = 11,
-	Parent = adv,
-})
-mk("UICorner", { CornerRadius = UDim.new(0, 5) }, modeBtn)
-local inBtn = mk("TextButton", {
-	Size = UDim2.fromOffset(140, 26),
-	Position = UDim2.fromOffset(142, 0),
-	BackgroundColor3 = Color3.fromRGB(50, 50, 75),
-	Text = "إدخال: " .. CFG.input,
-	TextColor3 = Color3.new(1, 1, 1),
-	Font = Enum.Font.GothamBold,
-	TextSize = 11,
-	Parent = adv,
-})
-mk("UICorner", { CornerRadius = UDim.new(0, 5) }, inBtn)
+local autoBtn = rowBtn("🎯 تلقائي", 8, 150, 140, Color3.fromRGB(40, 95, 130))
+local manualBtn = rowBtn("✋ يدوي", 152, 150, 140, Color3.fromRGB(70, 60, 150))
+local drawBtn = rowBtn("✏️ رسم", 8, 190, 140, Color3.fromRGB(150, 100, 40))
+local stopBtn = rowBtn("⏹ ايقاف", 152, 190, 140, Color3.fromRGB(150, 45, 45))
 
--- settings gear toggles adv
-local gearBtn = mk("TextButton", {
-	Size = UDim2.fromOffset(26, 20),
-	Position = UDim2.new(1, -32, 0, 4),
-	BackgroundColor3 = Color3.fromRGB(70, 60, 90),
-	Text = "=",
-	TextColor3 = Color3.new(1, 1, 1),
-	Font = Enum.Font.GothamBold,
-	TextSize = 12,
-	Parent = bar,
-})
-mk("UICorner", { CornerRadius = UDim.new(0, 5) }, gearBtn)
+-- سحب القائمة
+do
+    local drag = false
+    bar.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            drag = true
+        end
+    end)
+    bar.InputEnded:Connect(function() drag = false end)
+    UIS.InputChanged:Connect(function(i)
+        if drag and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            panel.Position = UDim2.new(panel.Position.X.Scale, panel.Position.X.Offset + i.Delta.X,
+                panel.Position.Y.Scale, panel.Position.Y.Offset + i.Delta.Y)
+        end
+    end)
+end
 
--- move gear next to close (adjust positions)
-closeBtn.Position = UDim2.new(1, -32, 0, 4)
-gearBtn.Position = UDim2.new(1, -62, 0, 4)
+closeBtn.MouseButton1Click:Connect(function()
+    gui:Destroy()
+    if fxGui then fxGui:Destroy() end
+end)
 
 gearBtn.MouseButton1Click:Connect(function()
-	adv.Visible = not adv.Visible
-	panel.Size = UDim2.fromOffset(292, adv.Visible and 224 or 216)
+    adv.Visible = not adv.Visible
+    panel.Size = UDim2.fromOffset(300, adv.Visible and 280 or 224)
 end)
-closeBtn.MouseButton1Click:Connect(function()
-	gui:Destroy()
-	logGui:Destroy()
-end)
-
--- drag panel
-do
-	local drag = false
-	bar.InputBegan:Connect(function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-			drag = true
-		end
-	end)
-	bar.InputEnded:Connect(function() drag = false end)
-	UIS.InputChanged:Connect(function(i)
-		if drag and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-			panel.Position = UDim2.new(panel.Position.X.Scale, panel.Position.X.Offset + i.Delta.X,
-				panel.Position.Y.Scale, panel.Position.Y.Offset + i.Delta.Y)
-		end
-	end)
-end
 
 pasteBtn.MouseButton1Click:Connect(function()
-	local ok2, t = pcall(function() return getclipboard() end)
-	if ok2 and type(t) == "string" and t ~= "" then
-		urlBox.Text = t:gsub("%s+$", "")
-		usay("الرابط اتلصق")
-	else
-		usay("الحافظة فاضية")
-	end
+    local ok, t = pcall(function() return getclipboard() end)
+    if ok and type(t) == "string" and t ~= "" then
+        urlBox.Text = t:gsub("%s+$", "")
+        say("الرابط اتلصق ✓")
+    else
+        say("الحافظة فاضية", Color3.fromRGB(255, 170, 120))
+    end
 end)
 
--- ===== green frame (always visible, driven by UIS) =====
-local fxGui = Instance.new("ScreenGui")
-fxGui.IgnoreGuiInset = true
-fxGui.DisplayOrder = 9998
-fxGui.Parent = hud
+-- ==================== إعدادات متقدمة ====================
+local adv = mk("Frame", {
+    Size = UDim2.new(1, -16, 0, 56),
+    Position = UDim2.fromOffset(8, 228),
+    BackgroundTransparency = 1,
+    Visible = false,
+    Parent = panel,
+})
+local modeBtn = mk("TextButton", {
+    Size = UDim2.fromOffset(140, 30),
+    Position = UDim2.fromOffset(0, 0),
+    BackgroundColor3 = Color3.fromRGB(80, 60, 130),
+    Text = "الوضع: طبع",
+    TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    Parent = adv,
+})
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, modeBtn)
+local inBtn = mk("TextButton", {
+    Size = UDim2.fromOffset(144, 30),
+    Position = UDim2.fromOffset(144, 0),
+    BackgroundColor3 = Color3.fromRGB(50, 50, 75),
+    Text = "إدخال: " .. CFG.input,
+    TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    Parent = adv,
+})
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, inBtn)
 
-local fx = mk("Frame", {
-	Size = UDim2.fromOffset(rect.w, rect.h),
-	Position = UDim2.fromOffset(rect.x, rect.y),
-	BackgroundColor3 = Color3.fromRGB(60, 255, 120),
-	BackgroundTransparency = 0.92,
-	BorderSizePixel = 0,
-	Visible = true,
-	ZIndex = 1,
-}, fxGui)
-mk("UIStroke", { Color = Color3.fromRGB(60, 255, 120), Thickness = 2 }, fx)
+local thrVal = mk("TextLabel", {
+    Size = UDim2.fromOffset(130, 26),
+    Position = UDim2.fromOffset(0, 30),
+    BackgroundTransparency = 1,
+    Text = "الحساسية: 0.55",
+    TextColor3 = Color3.fromRGB(180, 180, 210),
+    Font = Enum.Font.Gotham,
+    TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Parent = adv,
+})
+local function thrBtn(t, x)
+    local b = mk("TextButton", {
+        Size = UDim2.fromOffset(40, 24),
+        Position = UDim2.fromOffset(x, 30),
+        BackgroundColor3 = Color3.fromRGB(60, 60, 85),
+        Text = t,
+        TextColor3 = Color3.new(1, 1, 1),
+        Font = Enum.Font.GothamBold,
+        TextSize = 13,
+        Parent = adv,
+    })
+    mk("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
+    return b
+end
+local thrMinus = thrBtn("-", 196)
+local thrPlus = thrBtn("+", 244)
+thrMinus.MouseButton1Click:Connect(function()
+    CFG.thresh = math.max(0.15, CFG.thresh - 0.05)
+    thrVal.Text = ("الحساسية: %.2f"):format(CFG.thresh)
+end)
+thrPlus.MouseButton1Click:Connect(function()
+    CFG.thresh = math.min(0.9, CFG.thresh + 0.05)
+    thrVal.Text = ("الحساسية: %.2f"):format(CFG.thresh)
+end)
 
+modeBtn.MouseButton1Click:Connect(function()
+    CFG.mode = (CFG.mode == "Print") and "Line" or "Print"
+    modeBtn.Text = "الوضع: " .. (CFG.mode == "Print" and "طبع" or "خطوط")
+end)
+inBtn.MouseButton1Click:Connect(function()
+    local o = { "Touch", "Mouse", "Exec" }
+    local i = table.find(o, CFG.input) or 1
+    CFG.input = o[(i % #o) + 1]
+    inBtn.Text = "إدخال: " .. CFG.input
+end)
+
+-- ==================== الإطار الأخضر ====================
+local fxGui
+local fx
 local handles = {}
-for _, s in ipairs({ {0, 0}, {1, 0}, {1, 1}, {0, 1} }) do
-	local h = mk("Frame", {
-		Size = UDim2.fromOffset(24, 24),
-		BackgroundColor3 = Color3.fromRGB(60, 255, 120),
-		BackgroundTransparency = 0.1,
-		BorderSizePixel = 0,
-		ZIndex = 2,
-	}, fxGui)
-	mk("UICorner", { CornerRadius = UDim.new(1, 0) }, h)
-	handles[#handles + 1] = { f = h, ax = s[1], ay = s[2] }
+
+local function ensureFx()
+    if fxGui then return end
+    fxGui = Instance.new("ScreenGui")
+    fxGui.IgnoreGuiInset = true
+    fxGui.DisplayOrder = 9998
+    fxGui.Parent = hud
+
+    fx = mk("Frame", {
+        Size = UDim2.fromOffset(0, 0),
+        BackgroundColor3 = Color3.fromRGB(60, 255, 120),
+        BackgroundTransparency = 0.92,
+        BorderSizePixel = 0,
+        Visible = false,
+        ZIndex = 1,
+    }, fxGui)
+    mk("UIStroke", { Color = Color3.fromRGB(60, 255, 120), Thickness = 2 }, fx)
+
+    for _, s in ipairs({ {0,0}, {1,0}, {1,1}, {0,1} }) do
+        local h = mk("Frame", {
+            Size = UDim2.fromOffset(24, 24),
+            BackgroundColor3 = Color3.fromRGB(60, 255, 120),
+            BackgroundTransparency = 0.1,
+            BorderSizePixel = 0,
+            ZIndex = 2,
+        }, fxGui)
+        mk("UICorner", { CornerRadius = UDim.new(1, 0) }, h)
+        handles[#handles + 1] = { f = h, ax = s[1], ay = s[2] }
+    end
 end
 
 local function syncFx()
-	fx.Position = UDim2.fromOffset(rect.x, rect.y)
-	fx.Size = UDim2.fromOffset(rect.w, rect.h)
-	for _, h in ipairs(handles) do
-		h.f.Position = UDim2.fromOffset(
-			rect.x + h.ax * rect.w - 12,
-			rect.y + h.ay * rect.h - 12)
-	end
+    if not rect then
+        if fx then fx.Visible = false end
+        for _, h in ipairs(handles) do h.f.Visible = false end
+        return
+    end
+    ensureFx()
+    fx.Position = UDim2.fromOffset(rect.x, rect.y)
+    fx.Size = UDim2.fromOffset(rect.w, rect.h)
+    fx.Visible = true
+    for _, h in ipairs(handles) do
+        h.f.Visible = true
+        h.f.Position = UDim2.fromOffset(rect.x + h.ax * rect.w - 12, rect.y + h.ay * rect.h - 12)
+    end
 end
-syncFx()
 
 local op = nil
 local function cornerAt(px, py)
-	for _, h in ipairs(handles) do
-		local cx = rect.x + h.ax * rect.w
-		local cy = rect.y + h.ay * rect.h
-		if (px - cx) ^ 2 + (py - cy) ^ 2 < 900 then
-			return h
-		end
-	end
-	return nil
+    if not rect then return nil end
+    for _, h in ipairs(handles) do
+        local cx = rect.x + h.ax * rect.w
+        local cy = rect.y + h.ay * rect.h
+        if (px - cx) ^ 2 + (py - cy) ^ 2 < 900 then return h end
+    end
+    return nil
 end
 
 UIS.InputBegan:Connect(function(i)
-	if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then return end
-	local p = i.Position
-	local h = cornerAt(p.X, p.Y)
-	if h then
-		op = { kind = "corner", fx = (h.ax == 0) and (rect.x + rect.w) or rect.x,
-			fy = (h.ay == 0) and (rect.y + rect.h) or rect.y, ax = h.ax, ay = h.ay }
-	elseif p.X >= rect.x and p.X <= rect.x + rect.w and p.Y >= rect.y and p.Y <= rect.y + rect.h then
-		op = { kind = "move", sx = p.X, sy = p.Y, ax = rect.x, ay = rect.y }
-	end
+    if not rect then return end
+    if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then return end
+    local p = i.Position
+    local h = cornerAt(p.X, p.Y)
+    if h then
+        op = { kind = "corner", fx = (h.ax == 0) and (rect.x + rect.w) or rect.x,
+            fy = (h.ay == 0) and (rect.y + rect.h) or rect.y }
+    elseif p.X >= rect.x and p.X <= rect.x + rect.w and p.Y >= rect.y and p.Y <= rect.y + rect.h then
+        op = { kind = "move", sx = p.X, sy = p.Y, ax = rect.x, ay = rect.y }
+    end
 end)
 
 UIS.InputChanged:Connect(function(i)
-	if not op then return end
-	if i.UserInputType ~= Enum.UserInputType.MouseMovement and i.UserInputType ~= Enum.UserInputType.Touch then return end
-	local p = i.Position
-	if op.kind == "move" then
-		rect.x = math.clamp(op.ax + (p.X - op.sx), 10, vp.X - rect.w - 10)
-		rect.y = math.clamp(op.ay + (p.Y - op.sy), 90, vp.Y - rect.h - 108)
-	else
-		local x1, x2 = math.min(op.fx, p.X), math.max(op.fx, p.X)
-		local y1, y2 = math.min(op.fy, p.Y), math.max(op.fy, p.Y)
-		rect.x, rect.y = x1, y1
-		rect.w = math.max(80, x2 - x1)
-		rect.h = math.max(80, y2 - y1)
-	end
-	syncFx()
-	usay(("إطار: %d×%d"):format(math.floor(rect.w), math.floor(rect.h)))
+    if not op or not rect then return end
+    if i.UserInputType ~= Enum.UserInputType.MouseMovement and i.UserInputType ~= Enum.UserInputType.Touch then return end
+    local p = i.Position
+    if op.kind == "move" then
+        rect.x = math.clamp(op.ax + (p.X - op.sx), 10, vp.X - rect.w - 10)
+        rect.y = math.clamp(op.ay + (p.Y - op.sy), 90, vp.Y - rect.h - 108)
+    else
+        local x1, x2 = math.min(op.fx, p.X), math.max(op.fx, p.X)
+        local y1, y2 = math.min(op.fy, p.Y), math.max(op.fy, p.Y)
+        rect.x, rect.y = x1, y1
+        rect.w = math.max(80, x2 - x1)
+        rect.h = math.max(80, y2 - y1)
+    end
+    syncFx()
+    say(("الإطار %d×%d — اسحبه فوق اللوحة"):format(math.floor(rect.w), math.floor(rect.h)), Color3.fromRGB(120, 220, 255))
 end)
 
 UIS.InputEnded:Connect(function(i)
-	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-		op = nil
-	end
+    if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+        op = nil
+    end
 end)
 
--- ===== auto scan =====
+-- ==================== تلقائي ====================
 local function lightColor(c)
-	local _, s, v = c:ToHSV()
-	return s < 0.35 and v > 0.7
+    local _, s, v = c:ToHSV()
+    return s < 0.35 and v > 0.7
 end
 
 autoBtn.MouseButton1Click:Connect(function()
-	usay("مسح تلقائي...")
-	local best, bestArea = nil, 0
-	local found = 0
+    say("جاري البحث عن اللوحة...", Color3.fromRGB(150, 220, 255))
+    local best, bestArea = nil, 0
 
-	-- PlayerGui UI
-	for _, o in ipairs(plr.PlayerGui:GetDescendants()) do
-		if o:IsA("Frame") or o:IsA("ImageLabel") then
-			local ap, as = o.AbsolutePosition, o.AbsoluteSize
-			if ap and as and as.X >= 80 and as.Y >= 80 then
-				if lightColor(o.BackgroundColor3) and o.BackgroundTransparency < 0.5 then
-					found = found + 1
-					local a = as.X * as.Y
-					if a > bestArea then
-						bestArea = a
-						best = { x = ap.X, y = ap.Y, w = as.X, h = as.Y }
-					end
-				end
-			end
-		end
-	end
+    for _, o in ipairs(plr.PlayerGui:GetDescendants()) do
+        if o:IsA("Frame") or o:IsA("ImageLabel") then
+            local ap, as = o.AbsolutePosition, o.AbsoluteSize
+            if ap and as and as.X >= 80 and as.Y >= 80 then
+                if lightColor(o.BackgroundColor3) and o.BackgroundTransparency < 0.5 then
+                    local a = as.X * as.Y
+                    if a > bestArea then
+                        bestArea = a
+                        best = { x = ap.X, y = ap.Y, w = as.X, h = as.Y }
+                    end
+                end
+            end
+        end
+    end
 
-	if best then
-		rect = best
-		syncFx()
-		usay(("اتلقطت من UI %d×%d"):format(math.floor(rect.w), math.floor(rect.h)))
-	else
-		usay("UI مافيش لوحة، إسحب الإطار يدوي فوق اللوحة")
-	end
-	_ = found
+    if best then
+        rect = best
+        syncFx()
+        say(("اتلقطت %d×%d — ظبط الإطار بالزوايا"):format(math.floor(rect.w), math.floor(rect.h)))
+    else
+        rect = {
+            x = math.max(10, math.floor(vp.X / 2) - 280),
+            y = math.max(90, math.floor(vp.Y / 2) - 180),
+            w = 560, h = 360,
+        }
+        syncFx()
+        say("مافيش كشف تلقائي — اسحب الإطار الأخضر يدوي فوق اللوحة", Color3.fromRGB(255, 190, 120))
+    end
 end)
 
--- ===== image fetching =====
+-- ==================== يدوي ====================
+manualBtn.MouseButton1Click:Connect(function()
+    rect = {
+        x = math.max(10, math.floor(vp.X / 2) - 280),
+        y = math.max(90, math.floor(vp.Y / 2) - 180),
+        w = 560, h = 360,
+    }
+    syncFx()
+    say("اسحب الإطار فوق اللوحة وكبّره من الزوايا", Color3.fromRGB(150, 220, 255))
+end)
+
+-- ==================== تحميل الصورة ====================
 local function urlenc(s)
-	return (s:gsub("[^%w%-%._~]", function(c) return string.format("%%%02X", c:byte()) end))
+    return (s:gsub("[^%w%-%._~]", function(c) return string.format("%%%02X", c:byte()) end))
 end
 local UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
 
 local function fetchUrl(u)
-	local rq = request or http_request or (syn and syn.request)
-	if rq then
-		local ok2, r = pcall(function()
-			return rq({ Url = u, Method = "GET", Headers = { ["User-Agent"] = UA, ["Accept"] = "image/*" } })
-		end)
-		if ok2 and r and r.StatusCode == 200 and r.Body and #r.Body > 64 then return r.Body end
-	end
-	local ok3, b = pcall(function() return game:HttpGet(u) end)
-	if ok3 and type(b) == "string" and #b > 64 then return b end
-	return nil
+    local rq = request or http_request or (syn and syn.request)
+    if rq then
+        local ok, r = pcall(function()
+            return rq({ Url = u, Method = "GET", Headers = { ["User-Agent"] = UA, ["Accept"] = "image/*" } })
+        end)
+        if ok and r and r.StatusCode == 200 and r.Body and #r.Body > 64 then return r.Body end
+    end
+    local ok2, b = pcall(function() return game:HttpGet(u) end)
+    if ok2 and type(b) == "string" and #b > 64 then return b end
+    return nil
 end
 
 local function magic(d)
-	if not d or #d < 40 then return nil end
-	if d:sub(1, 4) == "\137PNG" then return "png" end
-	if d:byte(1) == 0xFF and d:byte(2) == 0xD8 then return "jpg" end
-	if d:sub(1, 4) == "GIF8" then return "gif" end
-	return "bin"
-end
-
-local function createEIFromData(data, ext)
-	local name = ("dmp_%d.%s"):format(os.clock() * 100, ext)
-	local wf = pcall(function() writefile(name, data) end)
-	if not wf then log("writefile فشل") return nil end
-	local gca, cid = pcall(function() return getcustomasset(name) end)
-	if not gca then log("getcustomasset فشل") return nil end
-	log(("cached: " .. tostring(cid)))
-	for _ = 1, 8 do
-		local e = nil
-		pcall(function()
-			if AS.CreateEditableImageAsync and Content then
-				local ok4 = pcall(function() e = AS.CreateEditableImageAsync(Content.fromUri(cid)) end)
-				_ = ok4
-			end
-		end)
-		if not e then
-			pcall(function()
-				e = AS.CreateEditableImage({ Image = cid })
-			end)
-		end
-		if e and math.floor(e.Size.X) >= 8 then return e end
-		task.wait(0.15)
-	end
-	log("تعذر إنشاء صورة قابلة للقراءة")
-	return nil
-end
-
-local function readPixelsOf(ei)
-	local sz = ei.Size
-	local w, h = math.floor(sz.X), math.floor(sz.Y)
-	if w < 8 or h < 8 then return nil end
-	pcall(function() ei:LoadImageAsync() end)
-	task.wait(0.2)
-	for _, n in ipairs({ "ReadPixels", "readPixels", "GetPixels" }) do
-		local ok4, res = pcall(function() return ei[n](ei, Vector2.new(0, 0), Vector2.new(w, h)) end)
-		if ok4 and res ~= nil then
-			local t = typeof(res)
-			local len = (t == "buffer") and buffer.len(res) or (t == "string" and #res) or (t == "table" and #res) or 0
-			if len >= w * h * 3 then
-				log(("pixels %dx%d via %s"):format(w, h, n))
-				return res, w, h, t
-			end
-		end
-	end
-	log("ReadPixels رجعت فاضي")
-	return nil
+    if not d or #d < 40 then return nil end
+    if d:sub(1, 4) == "\137PNG" then return "png" end
+    if d:byte(1) == 0xFF and d:byte(2) == 0xD8 then return "jpg" end
+    if d:sub(1, 4) == "GIF8" then return "gif" end
+    return "png"
 end
 
 local function loadImg(src)
-	if not grayFull then return end
-	src = (src or ""):gsub("%s+$", "")
-	if src == "" then
-		usay("الصق رابط صورة الأول")
-		return
-	end
-	task.spawn(function()
-		usay("جاري جلب...")
-		local d = fetchUrl(src)
-		if not d then
-			-- proxy fallback
-			local e = urlenc(src)
-			local proxies = {
-				"https://wsrv.nl/?url=" .. e .. "&output=png&w=512",
-				"https://images.weserv.nl/?url=" .. e .. "&output=png&w=512",
-				"https://api.allorigins.win/raw?url=" .. e,
-			}
-			for idx, u in ipairs(proxies) do
-				usay("بروكسي " .. idx .. "/3")
-				d = fetchUrl(u)
-				if d then break end
-			end
-		end
-		if not d then
-			usay("الشبكة رفضت — نزّل الصورة وسمّيها dmp.png في مجلد Delta")
-			return
-		end
-		local ext = magic(d)
-		local ei = createEIFromData(d, ext)
-		if not ei then
-			usay("فشل تحميل الصورة في الذاكرة")
-			return
-		end
-		local pix, w, h, t = readPixelsOf(ei)
-		if not pix then
-			usay("مقدرش اقرأ البكسلات")
-			return
-		end
-		grayFull = table.create(w * h)
-		srcW, srcH = w, h
-		local b0 = (t == "table" and pix[0] ~= nil) and 1 or 0
-		local function at(o)
-			if t == "buffer" then return buffer.readu8(pix, o) end
-			if t == "string" then return pix:byte(o + 1) or 255 end
-			return (pix[o + b0] or 255)
-		end
-		local probe = at(0)
-		local sc = probe > 1.5 and (1 / 255) or 1
-		for y = 0, h - 1 do
-			for x = 0, w - 1 do
-				local o = (y * w + x) * 4
-				local r = at(o) * sc
-				local g = at(o + 1) * sc
-				local bl = at(o + 2) * sc
-				grayFull[y * w + x + 1] = 0.299 * r + 0.587 * g + 0.114 * bl
-			end
-		end
-		usay(("الصورة جاهزة %d×%d"):format(w, h))
-	end)
+    src = (src or ""):gsub("%s+$", "")
+    if src == "" then
+        say("الصق رابط صورة الأول", Color3.fromRGB(255, 170, 120))
+        return
+    end
+    task.spawn(function()
+        say("جاري تحميل الصورة...", Color3.fromRGB(150, 220, 255))
+        local d = fetchUrl(src)
+        if not d then
+            local e = urlenc(src)
+            local proxies = {
+                "https://wsrv.nl/?url=" .. e .. "&output=png&w=512",
+                "https://images.weserv.nl/?url=" .. e .. "&output=png&w=512",
+                "https://api.allorigins.win/raw?url=" .. e,
+            }
+            for i, u in ipairs(proxies) do
+                say(("بروكسي %d/3..."):format(i), Color3.fromRGB(150, 220, 255))
+                d = fetchUrl(u)
+                if d then break end
+            end
+        end
+        if not d then
+            say("مقدرش أجيب الصورة — نزّلها باسم dmp.png في مجلد Delta", Color3.fromRGB(255, 150, 150))
+            return
+        end
+
+        local wf = pcall(function() writefile("dmp_img." .. magic(d), d) end)
+        if not wf then say("فشل حفظ الملف") return end
+        local gca, cid = pcall(function() return getcustomasset("dmp_img." .. magic(d)) end)
+        if not gca then say("getcustomasset فشل") return end
+
+        local ei
+        pcall(function()
+            if AS.CreateEditableImageAsync and Content then
+                ei = AS.CreateEditableImageAsync(Content.fromUri(cid))
+            end
+        end)
+        if not ei then
+            pcall(function() ei = AS.CreateEditableImage({ Image = cid }) end)
+        end
+        if not ei then say("فشل إنشاء الصورة") return end
+        task.wait(0.5)
+
+        local sz = ei.Size
+        local w, h = math.floor(sz.X), math.floor(sz.Y)
+        if w < 8 or h < 8 then say("الصورة فاضية أو مرفوضة") return end
+
+        local pix
+        for _, name in ipairs({ "ReadPixels", "readPixels", "GetPixels" }) do
+            local ok, res = pcall(function() return ei[name](ei, Vector2.new(0, 0), Vector2.new(w, h)) end)
+            if ok and res ~= nil then
+                local t = typeof(res)
+                local len = (t == "buffer") and buffer.len(res) or (t == "string" and #res) or (t == "table" and #res) or 0
+                if len >= w * h * 3 then pix = res; break end
+            end
+        end
+        if not pix then say("مقدرش أقرأ البكسلات") return end
+
+        local t = typeof(pix)
+        local b0 = (t == "table" and pix[0] ~= nil) and 1 or 0
+        local function at(o)
+            if t == "buffer" then return buffer.readu8(pix, o) end
+            if t == "string" then return pix:byte(o + 1) or 255 end
+            return (pix[o + b0] or 255)
+        end
+        local probe = at(0)
+        local sc = probe > 1.5 and (1 / 255) or 1
+
+        srcW, srcH = w, h
+        grayFull = table.create(w * h)
+        for y = 0, h - 1 do
+            for x = 0, w - 1 do
+                local o = (y * w + x) * 4
+                local r = at(o) * sc
+                local g = at(o + 1) * sc
+                local bl = at(o + 2) * sc
+                grayFull[y * w + x + 1] = 0.299 * r + 0.587 * g + 0.114 * bl
+            end
+        end
+        say(("الصورة جاهزة %d×%d — اضغط اطبع"):format(w, h))
+    end)
 end
 
--- ===== mask & strokes =====
-local function buildMask()
-	if not grayFull then return false end
-	local detail = math.clamp(math.floor(rect.w / 3), 32, 140)
-	local step = math.max(1, math.floor(srcW / detail))
-	maskW = math.max(2, math.floor(srcW / step))
-	maskH = math.max(2, math.floor(srcH / step))
-	gray = table.create(maskW * maskH, 1)
-	for y = 0, maskH - 1 do
-		local row = y * step * srcW
-		for x = 0, maskW - 1 do
-			gray[y * maskW + x + 1] = grayFull[row + x * step + 1]
-		end
-	end
-	log(("mask %dx%d"):format(maskW, maskH))
-	return true
-end
-
+-- ==================== بناء الخطوط ====================
 local function buildStrokes()
-	local strokes = {}
-	if not gray or not rect then return strokes end
-	local total = maskW * maskH
-	local solid = table.create(total, false)
-	for i = 1, total do solid[i] = gray[i] < CFG.thresh end
-	CFG.maxPts = math.clamp(math.floor(rect.w * rect.h / 250), 800, 6000)
-	local sp = math.clamp(math.floor(math.sqrt(total / (2 * CFG.maxPts)) + 0.5), 1, 8)
-	local sx = rect.w / (maskW - 1)
-	local sy = rect.h / (maskH - 1)
-	local n = 0
-	local cur, lastX = nil, -99
-	for ry = 0, maskH - 1, sp do
-		local flip = (math.floor(ry / sp) % 2) == 1
-		local from, to, st = 0, maskW - 1, 1
-		if flip then from, to, st = maskW - 1, 0, -1 end
-		local x = from
-		while (st > 0 and x <= to) or (st < 0 and x >= to) do
-			if solid[ry * maskW + x + 1] then
-				if not cur or math.abs(x - lastX) > 5 then
-					cur = {}
-					strokes[#strokes + 1] = cur
-				end
-				cur[#cur + 1] = Vector2.new(rect.x + x * sx, rect.y + ry * sy)
-				n = n + 1
-				lastX = x
-				if n >= CFG.maxPts then return strokes end
-			else
-				lastX = -99
-			end
-			x = x + st
-		end
-	end
-	log(("strokes %d, points %d"):format(#strokes, n))
-	return strokes
+    local strokes = {}
+    if not grayFull or not rect then return strokes end
+    local detail = math.clamp(math.floor(rect.w / 3), 32, 140)
+    local step = math.max(1, math.floor(srcW / detail))
+    maskW = math.max(2, math.floor(srcW / step))
+    maskH = math.max(2, math.floor(srcH / step))
+    gray = table.create(maskW * maskH, 1)
+    for y = 0, maskH - 1 do
+        local row = y * step * srcW
+        for x = 0, maskW - 1 do
+            gray[y * maskW + x + 1] = grayFull[row + x * step + 1]
+        end
+    end
+
+    local total = maskW * maskH
+    local solid = table.create(total, false)
+    for i = 1, total do solid[i] = gray[i] < CFG.thresh end
+
+    CFG.maxPts = math.clamp(math.floor(rect.w * rect.h / 250), 800, 6000)
+    local sp = math.clamp(math.floor(math.sqrt(total / (2 * CFG.maxPts)) + 0.5), 1, 8)
+    local sx = rect.w / (maskW - 1)
+    local sy = rect.h / (maskH - 1)
+    local n = 0
+    local cur, lastX = nil, -99
+    for ry = 0, maskH - 1, sp do
+        local flip = (math.floor(ry / sp) % 2) == 1
+        local from, to, st = 0, maskW - 1, 1
+        if flip then from, to, st = maskW - 1, 0, -1 end
+        local x = from
+        while (st > 0 and x <= to) or (st < 0 and x >= to) do
+            if solid[ry * maskW + x + 1] then
+                if not cur or math.abs(x - lastX) > 6 then
+                    cur = {}
+                    strokes[#strokes + 1] = cur
+                end
+                cur[#cur + 1] = Vector2.new(rect.x + x * sx, rect.y + ry * sy)
+                n = n + 1
+                lastX = x
+                if n >= CFG.maxPts then return strokes end
+            else
+                lastX = -99
+            end
+            x = x + st
+        end
+    end
+    return strokes
 end
 
--- ===== input =====
+-- ==================== الإدخال ====================
 local function send(kind, p)
-	pcall(function()
-		if CFG.input == "Touch" then
-			local st = kind == "down" and Enum.UserInputState.Begin or (kind == "move" and Enum.UserInputState.Change or Enum.UserInputState.End)
-			VIM:SendTouchEvent(1, p, st)
-		elseif CFG.input == "Exec" then
-			mousemoveabs(p.X, p.Y)
-			if kind == "down" then mouse1press() elseif kind == "up" then mouse1release() end
-		else
-			VIM:SendMouseMove(p.X, p.Y)
-			if kind ~= "move" then
-				VIM:SendMouseButtonEvent(p.X, p.Y, 0, kind == "down", game, 1)
-			end
-		end
-	end)
+    pcall(function()
+        if CFG.input == "Touch" then
+            local st = Enum.UserInputState.Begin
+            if kind == "move" then st = Enum.UserInputState.Change elseif kind == "up" then st = Enum.UserInputState.End end
+            VIM:SendTouchEvent(1, p, st)
+        elseif CFG.input == "Exec" then
+            mousemoveabs(p.X, p.Y)
+            if kind == "down" then mouse1press() elseif kind == "up" then mouse1release() end
+        else
+            VIM:SendMouseMove(p.X, p.Y)
+            if kind ~= "move" then
+                VIM:SendMouseButtonEvent(p.X, p.Y, 0, kind == "down", game, 1)
+            end
+        end
+    end)
 end
 
--- ===== test =====
-testBtn.MouseButton1Click:Connect(function()
-	usay("اختبار إدخال (خط 40px)...")
-	local p = Vector2.new(rect.x + rect.w / 2, rect.y + rect.h / 2)
-	gui.Enabled = false
-	task.wait(0.3)
-	send("down", p)
-	for i = 1, 8 do task.wait(0.03) send("move", p + Vector2.new(i * 5, 0)) end
-	send("up", p + Vector2.new(40, 0))
-	task.wait(0.2)
-	gui.Enabled = true
-	usay("لو ظهر خط يبقى الإدخال شغال")
+-- ==================== رسم تجريبي ====================
+drawBtn.MouseButton1Click:Connect(function()
+    if running then return end
+    if not rect then
+        rect = {
+            x = math.max(10, math.floor(vp.X / 2) - 200),
+            y = math.max(90, math.floor(vp.Y / 2) - 150),
+            w = 400, h = 300,
+        }
+        syncFx()
+    end
+    say("بتتجرب خط عريض...", Color3.fromRGB(150, 220, 255))
+    running = true
+    gui.Enabled = false
+    task.spawn(function()
+        local p = Vector2.new(rect.x + rect.w / 2, rect.y + rect.h / 2)
+        send("down", p)
+        for i = 1, 10 do
+            task.wait(0.03)
+            send("move", p + Vector2.new(i * 8, 0))
+        end
+        send("up", p + Vector2.new(80, 0))
+        task.wait(0.1)
+        gui.Enabled = true
+        running = false
+        say("لو ظهر خط أسود → الإدخال شغال ✓")
+    end)
 end)
 
-inBtn.MouseButton1Click:Connect(function()
-	local o = { "Touch", "Mouse", "Exec" }
-	local idx = table.find(o, CFG.input) or 1
-	CFG.input = o[(idx % #o) + 1]
-	inBtn.Text = "إدخال: " .. CFG.input
-end)
-modeBtn.MouseButton1Click:Connect(function()
-	CFG.mode = (CFG.mode == "Print") and "Line" or "Print"
-	modeBtn.Text = "الوضع: " .. (CFG.mode == "Print" and "طبع" or "خطوط")
-end)
-
--- ===== print =====
+-- ==================== طبع ====================
 printBtn.MouseButton1Click:Connect(function()
-	if running then return end
-	if not grayFull then
-		loadImg(urlBox.Text)
-		return
-	end
-	if not buildMask() then
-		usay("مفيش صورة محملة")
-		return
-	end
-	local strokes = buildStrokes()
-	if #strokes < 3 then
-		usay("الصورة فاضية — خفّض الحساسية أو بدّل الوضع")
-		return
-	end
-	running = true
-	stopReq = false
-	gui.Enabled = false
-	task.spawn(function()
-		for _, s in ipairs(strokes) do
-			if stopReq then break end
-			if #s > 0 then
-				send("down", s[1])
-				task.wait(CFG.delay * 1.5)
-				for i = 2, #s do
-					if stopReq then break end
-					send("move", s[i])
-					task.wait(CFG.delay)
-				end
-				send("up", s[#s])
-				task.wait(CFG.delay)
-			end
-		end
-		running = false
-		gui.Enabled = true
-		usay(stopReq and "اتوقف" or "تم الرسم")
-	end)
+    if running then return end
+    if not grayFull then
+        loadImg(urlBox.Text)
+        return
+    end
+    if not rect then
+        rect = {
+            x = math.max(10, math.floor(vp.X / 2) - 280),
+            y = math.max(90, math.floor(vp.Y / 2) - 180),
+            w = 560, h = 360,
+        }
+        syncFx()
+        say("ظبط الإطار فوق اللوحة ثم اضغط اطبع تاني", Color3.fromRGB(255, 190, 120))
+        return
+    end
+    local strokes = buildStrokes()
+    if #strokes < 3 then
+        say("الصورة فاضية — خفّض الحساسية من ⚙", Color3.fromRGB(255, 170, 120))
+        return
+    end
+    running = true
+    stopReq = false
+    gui.Enabled = false
+    if fxGui then fxGui.Enabled = false end
+    task.spawn(function()
+        for _, s in ipairs(strokes) do
+            if stopReq then break end
+            if #s > 0 then
+                send("down", s[1])
+                task.wait(CFG.delay * 1.5)
+                for i = 2, #s do
+                    if stopReq then break end
+                    send("move", s[i])
+                    task.wait(CFG.delay)
+                end
+                send("up", s[#s])
+                task.wait(CFG.delay)
+            end
+        end
+        running = false
+        gui.Enabled = true
+        if fxGui then fxGui.Enabled = true end
+        say(stopReq and "اتوقف" or "تم الرسم ✓")
+    end)
 end)
 
 stopBtn.MouseButton1Click:Connect(function() stopReq = true end)
 
-usay("جاهز — إسحب الإطار وضع الرابط")
-
-end)
-
-if not ok then
-	warn("[DMP] ERROR: " .. tostring(err))
-	pcall(function()
-		logLabel.Text = "خطأ:\n" .. tostring(err)
-	end)
-end
+say("جاهز ✓")
