@@ -1,717 +1,768 @@
---============================================================--
---  DRAW MY PROMPT  v15  (clean build, English UI)
---============================================================--
+--[[=========================================================
+  DMP v3.0  |  Draw My Prompt - Image To Canvas
+  Target : Roblox live drawing sessions  (DraftDrawing)
+  Load   : loadstring(game:HttpGet(".../dmp3.lua"))()
+=========================================================]]
 
-local function showError(msg)
-    warn("[DMP v15 ERROR]", msg)
-    pcall(function()
-        local p = game:GetService("Players").LocalPlayer
-        local g = p and p:FindFirstChild("PlayerGui")
-        if not g then return end
-        local s = Instance.new("ScreenGui")
-        s.DisplayOrder = 999999
-        s.Parent = g
-        local f = Instance.new("Frame")
-        f.Size = UDim2.new(1, 0, 0, 90)
-        f.Position = UDim2.new(0, 0, 0, 0)
-        f.BackgroundColor3 = Color3.new(0.65, 0, 0)
-        f.Parent = s
-        local l = Instance.new("TextLabel")
-        l.Size = UDim2.new(1, -20, 1, -10)
-        l.Position = UDim2.new(0, 10, 0, 5)
-        l.BackgroundTransparency = 1
-        l.TextColor3 = Color3.new(1, 1, 1)
-        l.Font = Enum.Font.Gotham
-        l.TextSize = 13
-        l.TextWrapped = true
-        l.Text = "DMP v15 ERROR:\n" .. tostring(msg)
-        l.Parent = f
-    end)
-end
-
-local ok, err = pcall(function()
-
+local VERSION = "3.0"
 local Players = game:GetService("Players")
-local UIS = game:GetService("UserInputService")
-local VIM = game:GetService("VirtualInputManager")
-local AS = game:GetService("AssetService")
-local cam = workspace.CurrentCamera
-local plr = Players.LocalPlayer
+local RS = game:GetService("ReplicatedStorage")
+local LP = Players.LocalPlayer
 
-local CFG = { thresh = 0.55, delay = 0.011, input = "Mouse", mode = "Print" }
-
-local vp = cam.ViewportSize
-local rect
-local grayFull, srcW, srcH
-local running, stopReq = false, false
-
-local hud = plr:WaitForChild("PlayerGui")
-pcall(function()
-    local h = gethui()
-    if h and h ~= nil then hud = h end
-end)
-
-local function mk(cls, props, parent)
-    local o = Instance.new(cls)
-    for k, v in pairs(props or {}) do o[k] = v end
-    o.Parent = parent
-    return o
+--=========================================================
+-- 1) FIND REMOTE + CODEC
+--=========================================================
+local function findPath(root, path)
+	local cur = root
+	for seg in string.gmatch(path, "[^%.]+") do
+		cur = cur and cur:FindFirstChild(seg)
+	end
+	return cur
 end
 
---===== MENU =====
-local gui = mk("ScreenGui", { ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 999 }, hud)
-
-local panel = mk("Frame", {
-    Size = UDim2.fromOffset(300, 244),
-    Position = UDim2.new(1, -312, 0, 10),
-    BackgroundColor3 = Color3.fromRGB(20, 21, 30),
-    BorderSizePixel = 0,
-    Active = true,
-}, gui)
-mk("UICorner", { CornerRadius = UDim.new(0, 12) }, panel)
-mk("UIStroke", { Color = Color3.fromRGB(60, 120, 255), Thickness = 1 }, panel)
-
-local titleBar = mk("Frame", {
-    Size = UDim2.new(1, 0, 0, 36),
-    BackgroundColor3 = Color3.fromRGB(32, 34, 50),
-    BorderSizePixel = 0,
-    Active = true,
-}, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 12) }, titleBar)
-
-mk("TextLabel", {
-    Size = UDim2.new(1, -120, 1, 0),
-    Position = UDim2.new(0, 12, 0, 0),
-    BackgroundTransparency = 1,
-    Text = "DRAW MY PROMPT",
-    TextColor3 = Color3.new(1, 1, 1),
-    Font = Enum.Font.GothamBold,
-    TextSize = 15,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Parent = titleBar,
-})
-
-mk("TextLabel", {
-    Size = UDim2.fromOffset(40, 36),
-    Position = UDim2.new(1, -150, 0, 0),
-    BackgroundTransparency = 1,
-    Text = "v15",
-    TextColor3 = Color3.fromRGB(120, 220, 255),
-    Font = Enum.Font.GothamBold,
-    TextSize = 12,
-    Parent = titleBar,
-})
-
-local gear = mk("TextButton", {
-    Size = UDim2.fromOffset(30, 26),
-    Position = UDim2.new(1, -64, 0, 5),
-    BackgroundColor3 = Color3.fromRGB(66, 68, 90),
-    Text = "=",
-    TextColor3 = Color3.new(1, 1, 1),
-    Font = Enum.Font.GothamBold,
-    TextSize = 15,
-    Parent = titleBar,
-})
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, gear)
-
-local closeBtn = mk("TextButton", {
-    Size = UDim2.fromOffset(30, 26),
-    Position = UDim2.new(1, -34, 0, 5),
-    BackgroundColor3 = Color3.fromRGB(150, 50, 50),
-    Text = "X",
-    TextColor3 = Color3.new(1, 1, 1),
-    Font = Enum.Font.GothamBold,
-    TextSize = 15,
-    Parent = titleBar,
-})
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, closeBtn)
-
-local status = mk("TextLabel", {
-    Size = UDim2.new(1, -16, 0, 24),
-    Position = UDim2.fromOffset(8, 40),
-    BackgroundColor3 = Color3.fromRGB(12, 13, 18),
-    BorderSizePixel = 0,
-    Text = "Ready - paste URL then PRINT",
-    TextColor3 = Color3.fromRGB(150, 255, 150),
-    Font = Enum.Font.Gotham,
-    TextSize = 11,
-    TextWrapped = true,
-    TextXAlignment = Enum.TextXAlignment.Center,
-    Parent = panel,
-})
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, status)
-
-local function say(t, c)
-    status.Text = t
-    status.TextColor3 = c or Color3.fromRGB(150, 255, 150)
+local draft
+for _, d in ipairs(RS:GetDescendants()) do
+	if d.Name == "DraftDrawing" and d:IsA("RemoteEvent") then draft = d break end
 end
 
-local url = mk("TextBox", {
-    Size = UDim2.new(1, -62, 0, 32),
-    Position = UDim2.fromOffset(8, 68),
-    BackgroundColor3 = Color3.fromRGB(12, 13, 18),
-    BorderSizePixel = 0,
-    Text = "",
-    TextColor3 = Color3.new(1, 1, 1),
-    Font = Enum.Font.Gotham,
-    TextSize = 11,
-    PlaceholderText = "Image URL...",
-    ClearTextOnFocus = false,
-    Parent = panel,
-})
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, url)
-
-local paste = mk("TextButton", {
-    Size = UDim2.fromOffset(54, 32),
-    Position = UDim2.new(1, -62, 0, 68),
-    BackgroundColor3 = Color3.fromRGB(70, 90, 150),
-    Text = "PASTE",
-    TextColor3 = Color3.new(1, 1, 1),
-    Font = Enum.Font.GothamBold,
-    TextSize = 11,
-    Parent = panel,
-})
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, paste)
-
-local printBtn = mk("TextButton", {
-    Size = UDim2.new(1, -16, 0, 44),
-    Position = UDim2.fromOffset(8, 104),
-    BackgroundColor3 = Color3.fromRGB(28, 150, 70),
-    Text = "PRINT IMAGE",
-    TextColor3 = Color3.new(1, 1, 1),
-    Font = Enum.Font.GothamBold,
-    TextSize = 18,
-    Parent = panel,
-})
-mk("UICorner", { CornerRadius = UDim.new(0, 10) }, printBtn)
-
-local function rowBtn(t, x, y, w, col)
-    local b = mk("TextButton", {
-        Size = UDim2.fromOffset(w, 38),
-        Position = UDim2.fromOffset(x, y),
-        BackgroundColor3 = col,
-        Text = t,
-        TextColor3 = Color3.new(1, 1, 1),
-        Font = Enum.Font.GothamBold,
-        TextSize = 14,
-        Parent = panel,
-    })
-    mk("UICorner", { CornerRadius = UDim.new(0, 8) }, b)
-    return b
+local codec
+for _, p in ipairs({ "GameShared.DrawingCodec", "GalleryShared.DrawingCodec" }) do
+	local m = findPath(RS, p)
+	if m and m:IsA("ModuleScript") then
+		local ok, res = pcall(require, m)
+		if ok and type(res) == "table" then codec = res break end
+	end
 end
 
-local autoBtn   = rowBtn("AUTO", 8, 152, 140, Color3.fromRGB(40, 95, 130))
-local manualBtn = rowBtn("MANUAL", 152, 152, 140, Color3.fromRGB(75, 65, 155))
-local testBtn   = rowBtn("TEST DRAW", 8, 194, 140, Color3.fromRGB(160, 105, 40))
-local stopBtn   = rowBtn("STOP", 152, 194, 140, Color3.fromRGB(150, 45, 45))
+local CW, CH = 720, 516
+if codec then
+	if type(codec.Width) == "number" then CW = codec.Width end
+	if type(codec.Height) == "number" then CH = codec.Height end
+end
 
-local adv = mk("Frame", {
-    Size = UDim2.new(1, -16, 0, 56),
-    Position = UDim2.fromOffset(8, 236),
-    BackgroundTransparency = 1,
-    Visible = false,
-    Parent = panel,
-})
+local blankBase
+if codec and codec.Blank then
+	local ok, b = pcall(codec.Blank)
+	if ok and type(b) == "table" then
+		blankBase = b
+		CW = tonumber(b.width) or CW
+		CH = tonumber(b.height) or CH
+	end
+end
 
-local modeBtn = mk("TextButton", {
-    Size = UDim2.fromOffset(138, 28), Position = UDim2.fromOffset(0, 0),
-    BackgroundColor3 = Color3.fromRGB(85, 65, 140), Text = "Mode: Print",
-    TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 12,
-    Parent = adv,
-})
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, modeBtn)
+-- learn the real args the game sends (passive, invisible)
+local learned = { tag = "draft", n = 2, got = false }
+if draft and hookfunction then
+	pcall(function()
+		local old = draft.FireServer
+		hookfunction(old, function(self, ...)
+			local a = table.pack(...)
+			if typeof(a[1]) == "string" then learned.tag = a[1] end
+			if type(a[2]) == "number" then learned.n = a[2] end
+			learned.got = true
+			return old(self, ...)
+		end)
+	end)
+end
 
-local inBtn = mk("TextButton", {
-    Size = UDim2.fromOffset(140, 28), Position = UDim2.fromOffset(144, 0),
-    BackgroundColor3 = Color3.fromRGB(50, 50, 75), Text = "Input: Mouse",
-    TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 12,
-    Parent = adv,
-})
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, inBtn)
+--=========================================================
+-- 2) HTTP
+--=========================================================
+local function httpGet(url)
+	local ok, body
+	if syn and syn.request then
+		ok, body = pcall(function() return syn.request({ Url = url, Method = "GET" }).Body end)
+	elseif request then
+		ok, body = pcall(function() return request({ Url = url, Method = "GET" }).Body end)
+	elseif http and http.request then
+		ok, body = pcall(function() return http.request({ Url = url, Method = "GET" }).Body end)
+	end
+	if ok and type(body) == "string" and #body > 0 then return body end
+	ok, body = pcall(function() return game:HttpGet(url, true) end)
+	if ok and type(body) == "string" and #body > 0 then return body end
+	return nil, tostring(body)
+end
 
-local thrVal = mk("TextLabel", {
-    Size = UDim2.fromOffset(150, 26), Position = UDim2.fromOffset(0, 30),
-    BackgroundTransparency = 1, Text = "Threshold: 0.55",
-    TextColor3 = Color3.fromRGB(180, 180, 210), Font = Enum.Font.Gotham, TextSize = 11,
-    TextXAlignment = Enum.TextXAlignment.Left, Parent = adv,
-})
+local function urlEncode(s)
+	return (string.gsub(tostring(s), "([^%w%-%._~])", function(c)
+		return string.format("%%%02X", string.byte(c))
+	end))
+end
 
-local thrM = mk("TextButton", {
-    Size = UDim2.fromOffset(40, 22), Position = UDim2.fromOffset(180, 32),
-    BackgroundColor3 = Color3.fromRGB(60, 60, 85), Text = "-",
-    TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 14,
-    Parent = adv,
-})
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, thrM)
+--=========================================================
+-- 3) INFLATE (pure Lua)
+--=========================================================
+local LBASE  = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258}
+local LEXTRA = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0}
+local DBASE  = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577}
+local DEXTRA = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13}
 
-local thrP = mk("TextButton", {
-    Size = UDim2.fromOffset(40, 22), Position = UDim2.fromOffset(224, 32),
-    BackgroundColor3 = Color3.fromRGB(60, 60, 85), Text = "+",
-    TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold, TextSize = 14,
-    Parent = adv,
-})
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, thrP)
+local function inflate(data)
+	local pos, bitbuf, bitcnt = 1, 0, 0
 
--- drag menu
+	local function bits(k)
+		local v = 0
+		for i = 0, k - 1 do
+			if bitcnt == 0 then
+				bitbuf = string.byte(data, pos) or 0
+				pos = pos + 1
+				bitcnt = 8
+			end
+			v = v + (bitbuf % 2) * 2 ^ i
+			bitbuf = (bitbuf - bitbuf % 2) / 2
+			bitcnt = bitcnt - 1
+		end
+		return v
+	end
+
+	local out, op = {}, 0
+
+	local function buildTree(lengths, count)
+		local cnt = {}
+		for i = 1, 15 do cnt[i] = 0 end
+		for i = 1, count do
+			local l = lengths[i] or 0
+			if l > 0 then cnt[l] = cnt[l] + 1 end
+		end
+		local offs = { 0 }
+		for i = 1, 15 do offs[i + 1] = offs[i] + cnt[i] end
+		local cur = {}
+		for i = 1, 16 do cur[i] = offs[i] end
+		local syms = {}
+		for i = 1, count do
+			local l = lengths[i] or 0
+			if l > 0 then
+				syms[cur[l] + 1] = i - 1
+				cur[l] = cur[l] + 1
+			end
+		end
+		return cnt, syms
+	end
+
+	local function decode(cnt, syms)
+		local code, first, index = 0, 0, 0
+		for len = 1, 15 do
+			code = code * 2 + bits(1)
+			local c = cnt[len]
+			if code - first < c then
+				return syms[index + code - first + 1]
+			end
+			index = index + c
+			first = (first + c) * 2
+		end
+		error("inflate: bad code")
+	end
+
+	local litLen = {}
+	for i = 1, 144 do litLen[i] = 8 end
+	for i = 145, 256 do litLen[i] = 9 end
+	for i = 257, 280 do litLen[i] = 7 end
+	for i = 281, 288 do litLen[i] = 8 end
+	local fLitC, fLitS = buildTree(litLen, 288)
+
+	local distLen = {}
+	for i = 1, 32 do distLen[i] = 5 end
+	local fDstC, fDstS = buildTree(distLen, 32)
+
+	local last = 0
+	repeat
+		last = bits(1)
+		local btype = bits(2)
+
+		if btype == 0 then
+			bitcnt = 0; bitbuf = 0
+			local lo = string.byte(data, pos) or 0
+			local hi = string.byte(data, pos + 1) or 0
+			local ln = lo + hi * 256
+			pos = pos + 4
+			for i = 1, ln do
+				op = op + 1
+				out[op] = string.byte(data, pos) or 0
+				pos = pos + 1
+			end
+		else
+			local lc, ls, dc, ds
+			if btype == 1 then
+				lc, ls, dc, ds = fLitC, fLitS, fDstC, fDstS
+			elseif btype == 2 then
+				local hlit = bits(5) + 257
+				local hdist = bits(5) + 1
+				local hclen = bits(4) + 4
+				local order = {17,18,19,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,16}
+				local cl = {}
+				for i = 1, 19 do cl[i] = 0 end
+				for i = 1, hclen do cl[order[i] + 1] = bits(3) end
+				local cc, cs = buildTree(cl, 19)
+				local lens, total, i = {}, hlit + hdist, 1
+				while i <= total do
+					local s = decode(cc, cs)
+					if s < 16 then
+						lens[i] = s; i = i + 1
+					elseif s == 16 then
+						local prev = lens[i - 1] or 0
+						for _ = 1, 3 + bits(2) do lens[i] = prev; i = i + 1 end
+					elseif s == 17 then
+						for _ = 1, 3 + bits(3) do lens[i] = 0; i = i + 1 end
+					else
+						for _ = 1, 11 + bits(7) do lens[i] = 0; i = i + 1 end
+					end
+				end
+				local a, b = {}, {}
+				for j = 1, hlit do a[j] = lens[j] or 0 end
+				for j = 1, hdist do b[j] = lens[hlit + j] or 0 end
+				lc, ls = buildTree(a, hlit)
+				dc, ds = buildTree(b, hdist)
+			else
+				error("inflate: bad block type")
+			end
+
+			while true do
+				local s = decode(lc, ls)
+				if s < 256 then
+					op = op + 1
+					out[op] = s
+				elseif s == 256 then
+					break
+				else
+					local li = s - 256
+					local ln = LBASE[li] + bits(LEXTRA[li])
+					local dsym = decode(dc, ds)
+					local dist = DBASE[dsym + 1] + bits(DEXTRA[dsym + 1])
+					local start = op - dist + 1
+					for k = 0, ln - 1 do
+						out[op + 1] = out[start + k] or 0
+						op = op + 1
+					end
+				end
+			end
+		end
+	until last == 1
+
+	local parts, buf, bi = {}, {}, 0
+	for i = 1, op do
+		bi = bi + 1
+		buf[bi] = string.char(out[i])
+		if bi >= 2048 then
+			parts[#parts + 1] = table.concat(buf)
+			buf, bi = {}, 0
+		end
+	end
+	if bi > 0 then parts[#parts + 1] = table.concat(buf) end
+	return table.concat(parts)
+end
+
+--=========================================================
+-- 4) PNG DECODER
+--=========================================================
+local function decodePNG(bytes)
+	if string.sub(bytes, 1, 8) ~= "\137PNG\r\n\26\n" then return nil, "not a PNG" end
+	local pos = 9
+	local W, H, depth, ctype, interlace = 0, 0, 8, 6, 0
+	local idat, pal, trns = {}, nil, nil
+
+	while pos + 8 <= #bytes do
+		local len = string.unpack(">I4", bytes, pos)
+		local tag = string.sub(bytes, pos + 4, pos + 7)
+		local body = string.sub(bytes, pos + 8, pos + 8 + len - 1)
+		if tag == "IHDR" then
+			W = string.unpack(">I4", body, 1)
+			H = string.unpack(">I4", body, 5)
+			depth = string.byte(body, 9)
+			ctype = string.byte(body, 10)
+			interlace = string.byte(body, 13)
+		elseif tag == "PLTE" then pal = body
+		elseif tag == "tRNS" then trns = body
+		elseif tag == "IDAT" then idat[#idat + 1] = body
+		elseif tag == "IEND" then break end
+		pos = pos + 12 + len
+	end
+
+	if W == 0 or H == 0 then return nil, "bad PNG header" end
+	if interlace ~= 0 then return nil, "interlaced PNG" end
+	if depth ~= 8 then return nil, "PNG depth " .. tostring(depth) end
+
+	local raw = inflate(table.concat(idat))
+	local channels = ({ [0] = 1, [2] = 3, [3] = 1, [4] = 2, [6] = 4 })[ctype]
+	if not channels then return nil, "PNG color type " .. tostring(ctype) end
+
+	local bpp = channels
+	local stride = W * bpp
+	local prev = {}
+	for i = 1, stride do prev[i] = 0 end
+	local rows, p = {}, 1
+
+	for y = 0, H - 1 do
+		local f = string.byte(raw, p) or 0
+		p = p + 1
+		local row = {}
+		for i = 1, stride do row[i] = string.byte(raw, p + i - 1) or 0 end
+		p = p + stride
+
+		if f == 1 then
+			for i = bpp + 1, stride do row[i] = (row[i] + row[i - bpp]) % 256 end
+		elseif f == 2 then
+			for i = 1, stride do row[i] = (row[i] + prev[i]) % 256 end
+		elseif f == 3 then
+			for i = 1, stride do
+				local a = (i > bpp) and row[i - bpp] or 0
+				row[i] = (row[i] + math.floor((a + prev[i]) / 2)) % 256
+			end
+		elseif f == 4 then
+			for i = 1, stride do
+				local a = (i > bpp) and row[i - bpp] or 0
+				local b = prev[i]
+				local c = (i > bpp) and prev[i - bpp] or 0
+				local q = a + b - c
+				local pa, pb, pc = math.abs(q - a), math.abs(q - b), math.abs(q - c)
+				local pr = (pa <= pb and pa <= pc) and a or ((pb <= pc) and b or c)
+				row[i] = (row[i] + pr) % 256
+			end
+		end
+		prev = row
+		rows[y] = row
+	end
+
+	local function get(x, y)
+		local row = rows[y]
+		if not row then return 0, 0, 0, 0 end
+		if ctype == 6 then
+			local i = x * 4 + 1
+			return row[i], row[i + 1], row[i + 2], row[i + 3]
+		elseif ctype == 2 then
+			local i = x * 3 + 1
+			return row[i], row[i + 1], row[i + 2], 255
+		elseif ctype == 0 then
+			local v = row[x + 1] or 0
+			return v, v, v, 255
+		elseif ctype == 4 then
+			local i = x * 2 + 1
+			local v = row[i] or 0
+			return v, v, v, row[i + 1] or 255
+		elseif ctype == 3 then
+			local idx = row[x + 1] or 0
+			local r = string.byte(pal or "", idx * 3 + 1) or 0
+			local g = string.byte(pal or "", idx * 3 + 2) or 0
+			local b = string.byte(pal or "", idx * 3 + 3) or 0
+			local a = trns and (string.byte(trns, idx + 1) or 255) or 255
+			return r, g, b, a
+		end
+		return 0, 0, 0, 255
+	end
+
+	return { w = W, h = H, get = get }
+end
+
+--=========================================================
+-- 5) IMAGE  ->  COMMANDS
+--=========================================================
+local function quant(v)
+	local q = math.floor(v / 64) * 64 + 32
+	if q > 255 then q = 255 end
+	return q
+end
+
+local function buildCommands(img, cols, rows, skipWhite)
+	local cw = CW / cols
+	local ch = CH / rows
+	local grid = {}
+
+	for gy = 0, rows - 1 do
+		local line = {}
+		local sy = math.floor((gy + 0.5) * img.h / rows)
+		if sy > img.h - 1 then sy = img.h - 1 end
+		for gx = 0, cols - 1 do
+			local sx = math.floor((gx + 0.5) * img.w / cols)
+			if sx > img.w - 1 then sx = img.w - 1 end
+			local r, g, b, a = img.get(sx, sy)
+			local keep = true
+			if a and a < 40 then keep = false end
+			if keep then
+				r, g, b = quant(r), quant(g), quant(b)
+				if skipWhite and r > 200 and g > 200 and b > 200 then keep = false end
+			end
+			line[gx] = keep and { r, g, b } or false
+		end
+		grid[gy] = line
+	end
+
+	local cmds = {}
+	for gy = 0, rows - 1 do
+		local line = grid[gy]
+		local y = (gy + 0.5) * ch
+		local gx = 0
+		while gx < cols do
+			local c = line[gx]
+			if not c then
+				gx = gx + 1
+			else
+				local first = gx
+				while gx + 1 < cols do
+					local nx = line[gx + 1]
+					if nx and nx[1] == c[1] and nx[2] == c[2] and nx[3] == c[3] then
+						gx = gx + 1
+					else
+						break
+					end
+				end
+				local x1 = (first + 0.5) * cw
+				local x2 = (gx + 0.5) * cw
+				if x2 - x1 < 0.5 then x2 = x1 + 0.5 end
+				cmds[#cmds + 1] = {
+					kind = "stroke",
+					layer = 1,
+					erase = false,
+					color = { c[1], c[2], c[3] },
+					opacity = 1,
+					size = ch,
+					length = x2 - x1,
+					points = { x1, y, x2, y },
+					widths = { 115, 115 },
+				}
+				gx = gx + 1
+			end
+		end
+	end
+	return cmds
+end
+
+local function makeDrawing(cmds)
+	local d = blankBase
+	if d then
+		d.commands = cmds
+		return d
+	end
+	return { v = 1, px = 1, width = CW, height = CH, commands = cmds }
+end
+
+local function maxLimits()
+	local mc, mb = 400, math.huge
+	if codec then
+		mc = tonumber(codec.MaxCommands) or mc
+		mb = tonumber(codec.MaxBytes) or mb
+	end
+	return mc, mb
+end
+
+local function packFor(img, detail, skipWhite)
+	local maxCmds, maxBytes = maxLimits()
+	local cols = math.max(4, math.floor(detail))
+	local last = nil
+	for _ = 1, 7 do
+		local rows = math.max(2, math.floor(cols * CH / CW + 0.5))
+		local cmds = buildCommands(img, cols, rows, skipWhite)
+		if #cmds > 0 then
+			local drawing = makeDrawing(cmds)
+			local valid = true
+			if codec and codec.Validate then
+				local okv, rv = pcall(codec.Validate, drawing)
+				valid = okv and (rv ~= false)
+			end
+			if valid and codec and codec.Pack then
+				local okp, packed = pcall(codec.Pack, drawing)
+				if okp and typeof(packed) == "buffer" then
+					local n = buffer.len(packed)
+					last = { cols = cols, rows = rows, cmds = #cmds, bytes = n }
+					if #cmds <= maxCmds and n <= maxBytes then
+						return drawing, packed, last
+					end
+				end
+			end
+		end
+		cols = math.max(4, math.floor(cols * 0.72))
+	end
+	return nil, nil, last
+end
+
+--=========================================================
+-- 6) UI
+--=========================================================
+local gui
 do
-    local drag = false
-    titleBar.InputBegan:Connect(function(i)
-        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-            drag = true
-        end
-    end)
-    titleBar.InputEnded:Connect(function()
-        drag = false
-    end)
-    UIS.InputChanged:Connect(function(i)
-        if drag and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-            panel.Position = UDim2.new(panel.Position.X.Scale, panel.Position.X.Offset + i.Delta.X,
-                panel.Position.Y.Scale, panel.Position.Y.Offset + i.Delta.Y)
-        end
-    end)
+	local ok, cg = pcall(function() return game:GetService("CoreGui") end)
+	local host = ok and cg or LP:WaitForChild("PlayerGui")
+	local old = host:FindFirstChild("DMP_GUI")
+	if old then old:Destroy() end
+	gui = Instance.new("ScreenGui")
+	gui.Name = "DMP_GUI"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.Parent = host
 end
 
-closeBtn.MouseButton1Click:Connect(function()
-    gui:Destroy()
-    if frameGui then frameGui:Destroy() end
+local main = Instance.new("Frame")
+main.Size = UDim2.fromOffset(300, 214)
+main.Position = UDim2.new(0, 20, 0, 90)
+main.BackgroundColor3 = Color3.fromRGB(22, 22, 26)
+main.BorderSizePixel = 0
+main.Active = true
+main.Parent = gui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 10)
+corner.Parent = main
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(70, 70, 82)
+stroke.Thickness = 1
+stroke.Parent = main
+
+local header = Instance.new("TextLabel")
+header.Size = UDim2.new(1, 0, 0, 30)
+header.BackgroundColor3 = Color3.fromRGB(32, 32, 40)
+header.BorderSizePixel = 0
+header.Text = "  DMP v" .. VERSION .. "   |   Image To Canvas"
+header.TextColor3 = Color3.fromRGB(235, 235, 245)
+header.Font = Enum.Font.GothamBold
+header.TextSize = 13
+header.TextXAlignment = Enum.TextXAlignment.Left
+header.Parent = main
+
+local hc = Instance.new("UICorner")
+hc.CornerRadius = UDim.new(0, 10)
+hc.Parent = header
+
+-- drag
+local dragging, dragStart, startPos = false, nil, nil
+header.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = main.Position
+	end
+end)
+header.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end)
+game:GetService("UserInputService").InputChanged:Connect(function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		local d = input.Position - dragStart
+		main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+	end
 end)
 
-gear.MouseButton1Click:Connect(function()
-    adv.Visible = not adv.Visible
-    panel.Size = UDim2.fromOffset(300, adv.Visible and 300 or 244)
+local urlBox = Instance.new("TextBox")
+urlBox.Size = UDim2.new(1, -20, 0, 32)
+urlBox.Position = UDim2.new(0, 10, 0, 38)
+urlBox.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
+urlBox.BorderSizePixel = 0
+urlBox.PlaceholderText = "Paste image URL (Google / any direct link)"
+urlBox.Text = ""
+urlBox.ClearTextOnFocus = false
+urlBox.TextColor3 = Color3.fromRGB(235, 235, 245)
+urlBox.PlaceholderColor3 = Color3.fromRGB(120, 120, 135)
+urlBox.Font = Enum.Font.Gotham
+urlBox.TextSize = 12
+urlBox.TextXAlignment = Enum.TextXAlignment.Left
+urlBox.Parent = main
+Instance.new("UICorner", urlBox).CornerRadius = UDim.new(0, 6)
+local upad = Instance.new("UIPadding", urlBox)
+upad.PaddingLeft = UDim.new(0, 8)
+
+local detailBox = Instance.new("TextBox")
+detailBox.Size = UDim2.fromOffset(58, 26)
+detailBox.Position = UDim2.new(0, 10, 0, 78)
+detailBox.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
+detailBox.BorderSizePixel = 0
+detailBox.Text = "44"
+detailBox.TextColor3 = Color3.fromRGB(235, 235, 245)
+detailBox.Font = Enum.Font.GothamBold
+detailBox.TextSize = 12
+detailBox.Parent = main
+Instance.new("UICorner", detailBox).CornerRadius = UDim.new(0, 6)
+
+local detailLbl = Instance.new("TextLabel")
+detailLbl.Size = UDim2.fromOffset(120, 26)
+detailLbl.Position = UDim2.new(0, 74, 0, 78)
+detailLbl.BackgroundTransparency = 1
+detailLbl.Text = "Detail (columns)"
+detailLbl.TextColor3 = Color3.fromRGB(150, 150, 165)
+detailLbl.Font = Enum.Font.Gotham
+detailLbl.TextSize = 11
+detailLbl.TextXAlignment = Enum.TextXAlignment.Left
+detailLbl.Parent = main
+
+local skipBtn = Instance.new("TextButton")
+skipBtn.Size = UDim2.fromOffset(96, 26)
+skipBtn.Position = UDim2.new(1, -106, 0, 78)
+skipBtn.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
+skipBtn.BorderSizePixel = 0
+skipBtn.Text = "Skip white: ON"
+skipBtn.TextColor3 = Color3.fromRGB(120, 220, 160)
+skipBtn.Font = Enum.Font.Gotham
+skipBtn.TextSize = 11
+skipBtn.Parent = main
+Instance.new("UICorner", skipBtn).CornerRadius = UDim.new(0, 6)
+local skipWhite = true
+skipBtn.MouseButton1Click:Connect(function()
+	skipWhite = not skipWhite
+	skipBtn.Text = "Skip white: " .. (skipWhite and "ON" or "OFF")
+	skipBtn.TextColor3 = skipWhite and Color3.fromRGB(120, 220, 160) or Color3.fromRGB(160, 160, 175)
 end)
 
-paste.MouseButton1Click:Connect(function()
-    local o, t = pcall(function() return getclipboard() end)
-    if o and type(t) == "string" and t ~= "" then
-        url.Text = t:gsub("%s+$", "")
-        say("URL pasted")
-    else
-        say("Clipboard empty", Color3.fromRGB(255, 170, 120))
-    end
-end)
-
-modeBtn.MouseButton1Click:Connect(function()
-    CFG.mode = (CFG.mode == "Print") and "Line" or "Print"
-    modeBtn.Text = "Mode: " .. CFG.mode
-end)
-
-inBtn.MouseButton1Click:Connect(function()
-    local o = { "Mouse", "Touch", "Exec" }
-    local i = table.find(o, CFG.input) or 1
-    CFG.input = o[i % #o + 1]
-    inBtn.Text = "Input: " .. CFG.input
-end)
-
-thrM.MouseButton1Click:Connect(function()
-    CFG.thresh = math.max(0.15, CFG.thresh - 0.05)
-    thrVal.Text = ("Threshold: %.2f"):format(CFG.thresh)
-end)
-
-thrP.MouseButton1Click:Connect(function()
-    CFG.thresh = math.min(0.9, CFG.thresh + 0.05)
-    thrVal.Text = ("Threshold: %.2f"):format(CFG.thresh)
-end)
-
---===== GREEN FRAME =====
-local frameGui = mk("ScreenGui", { IgnoreGuiInset = true, DisplayOrder = 998 }, hud)
-
-local fx = mk("Frame", {
-    Size = UDim2.fromOffset(0, 0),
-    BackgroundColor3 = Color3.fromRGB(60, 255, 120),
-    BackgroundTransparency = 0.92,
-    BorderSizePixel = 0,
-    Visible = false,
-}, frameGui)
-mk("UIStroke", { Color = Color3.fromRGB(60, 255, 120), Thickness = 2 }, fx)
-
-local handles = {}
-for _, s in ipairs({ {0, 0}, {1, 0}, {1, 1}, {0, 1} }) do
-    local h = mk("Frame", {
-        Size = UDim2.fromOffset(24, 24),
-        BackgroundColor3 = Color3.fromRGB(60, 255, 120),
-        BackgroundTransparency = 0.15,
-        BorderSizePixel = 0,
-        Visible = false,
-    }, frameGui)
-    mk("UICorner", { CornerRadius = UDim.new(1, 0) }, h)
-    handles[#handles + 1] = { f = h, ax = s[1], ay = s[2] }
+local function mkBtn(text, x, w, col)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(w, -6, 0, 32)
+	b.Position = UDim2.new(x, 8, 0, 112)
+	b.BackgroundColor3 = col
+	b.BorderSizePixel = 0
+	b.Text = text
+	b.TextColor3 = Color3.fromRGB(240, 240, 250)
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 12
+	b.Parent = main
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+	return b
 end
 
-local function syncFx()
-    if not rect then
-        fx.Visible = false
-        for _, h in ipairs(handles) do h.f.Visible = false end
-        return
-    end
-    fx.Position = UDim2.fromOffset(rect.x, rect.y)
-    fx.Size = UDim2.fromOffset(rect.w, rect.h)
-    fx.Visible = true
-    for _, h in ipairs(handles) do
-        h.f.Visible = true
-        h.f.Position = UDim2.fromOffset(rect.x + h.ax * rect.w - 12, rect.y + h.ay * rect.h - 12)
-    end
+local printBtn = mkBtn("PRINT DATA", 0, 0.34, Color3.fromRGB(58, 84, 128))
+local testBtn  = mkBtn("TEST DOT",   0.34, 0.3, Color3.fromRGB(84, 70, 120))
+local drawBtn  = mkBtn("DRAW",       0.64, 0.36, Color3.fromRGB(40, 130, 76))
+
+local logLbl = Instance.new("TextLabel")
+logLbl.Size = UDim2.new(1, -20, 0, 58)
+logLbl.Position = UDim2.new(0, 10, 0, 150)
+logLbl.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
+logLbl.BorderSizePixel = 0
+logLbl.Text = "Ready. Paste a URL."
+logLbl.TextColor3 = Color3.fromRGB(160, 200, 255)
+logLbl.Font = Enum.Font.Code
+logLbl.TextSize = 11
+logLbl.TextXAlignment = Enum.TextXAlignment.Left
+logLbl.TextYAlignment = Enum.TextYAlignment.Top
+logLbl.TextWrapped = true
+logLbl.Parent = main
+Instance.new("UICorner", logLbl).CornerRadius = UDim.new(0, 6)
+local lpad = Instance.new("UIPadding", logLbl)
+lpad.PaddingLeft = UDim.new(0, 6)
+lpad.PaddingTop = UDim.new(0, 5)
+
+local function log(msg)
+	logLbl.Text = tostring(msg)
+	print("[DMP] " .. tostring(msg))
 end
 
-local op = nil
-local function cornerAt(px, py)
-    if not rect then return nil end
-    for _, h in ipairs(handles) do
-        local cx = rect.x + h.ax * rect.w
-        local cy = rect.y + h.ay * rect.h
-        if (px - cx) ^ 2 + (py - cy) ^ 2 < 900 then return h end
-    end
-    return nil
+--=========================================================
+-- 7) ACTIONS
+--=========================================================
+local cache = { url = nil, detail = nil, img = nil }
+
+local function getImage()
+	local url = urlBox.Text
+	if url == nil or #url < 8 then
+		log("Paste a valid image URL first.")
+		return nil
+	end
+	local detail = tonumber(detailBox.Text) or 44
+	detail = math.clamp(detail, 8, 120)
+
+	if cache.img and cache.url == url then return cache.img, detail end
+
+	log("Downloading image...")
+	local w = math.max(8, math.floor(detail))
+	local h = math.max(8, math.floor(detail * CH / CW))
+
+	local tries = {
+		"https://images.weserv.nl/?url=" .. urlEncode(url) .. "&w=" .. w .. "&h=" .. h .. "&output=png&fit=inside&il",
+		url,
+	}
+	local err = "unknown"
+	for _, u in ipairs(tries) do
+		local body, herr = httpGet(u)
+		if body then
+			local img, derr = decodePNG(body)
+			if img then
+				cache.url, cache.img = url, img
+				log("Image OK  " .. img.w .. "x" .. img.h)
+				return img, detail
+			end
+			err = derr or "decode failed"
+		else
+			err = herr or "http failed"
+		end
+	end
+	log("Load failed: " .. tostring(err))
+	return nil
 end
 
-UIS.InputBegan:Connect(function(i)
-    if not rect then return end
-    if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then return end
-    local p = i.Position
-    local h = cornerAt(p.X, p.Y)
-    if h then
-        op = { kind = "corner", fx = (h.ax == 0) and (rect.x + rect.w) or rect.x,
-            fy = (h.ay == 0) and (rect.y + rect.h) or rect.y }
-    elseif p.X >= rect.x and p.X <= rect.x + rect.w and p.Y >= rect.y and p.Y <= rect.y + rect.h then
-        op = { kind = "move", sx = p.X, sy = p.Y, ax = rect.x, ay = rect.y }
-    end
-end)
-
-UIS.InputChanged:Connect(function(i)
-    if not op or not rect then return end
-    if i.UserInputType ~= Enum.UserInputType.MouseMovement and i.UserInputType ~= Enum.UserInputType.Touch then return end
-    local p = i.Position
-    if op.kind == "move" then
-        rect.x = math.clamp(op.ax + (p.X - op.sx), 10, vp.X - rect.w - 10)
-        rect.y = math.clamp(op.ay + (p.Y - op.sy), 80, vp.Y - rect.h - 90)
-    else
-        rect.x = math.min(op.fx, p.X)
-        rect.w = math.max(80, math.max(op.fx, p.X) - rect.x)
-        rect.y = math.min(op.fy, p.Y)
-        rect.h = math.max(80, math.max(op.fy, p.Y) - rect.y)
-    end
-    syncFx()
-end)
-
-UIS.InputEnded:Connect(function(i)
-    if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-        op = nil
-    end
-end)
-
---===== AUTO / MANUAL =====
-local function light(c)
-    local _, s, v = c:ToHSV()
-    return s < 0.35 and v > 0.7
+local function fire(drawing, packed)
+	if not draft then
+		log("DraftDrawing remote not found. Join a drawing round first.")
+		return false
+	end
+	local ok, err = pcall(function()
+		draft:FireServer(learned.tag, learned.n, packed)
+	end)
+	if ok then
+		log("Sent! cmds=" .. #drawing.commands .. "  bytes=" .. buffer.len(packed))
+		return true
+	end
+	log("Send error: " .. tostring(err))
+	return false
 end
 
-local function defaultRect()
-    return {
-        x = math.max(10, math.floor(vp.X / 2) - 280),
-        y = math.max(90, math.floor(vp.Y / 2) - 180),
-        w = 560, h = 360,
-    }
-end
-
-autoBtn.MouseButton1Click:Connect(function()
-    say("Scanning...", Color3.fromRGB(150, 220, 255))
-    local best, bestArea = nil, 0
-    for _, o in ipairs(plr.PlayerGui:GetDescendants()) do
-        if o:IsA("Frame") or o:IsA("ImageLabel") then
-            local ap, as = o.AbsolutePosition, o.AbsoluteSize
-            if ap and as and as.X >= 80 and as.Y >= 80 then
-                if light(o.BackgroundColor3) and o.BackgroundTransparency < 0.5 then
-                    local a = as.X * as.Y
-                    if a > bestArea then
-                        bestArea, best = a, { x = ap.X, y = ap.Y, w = as.X, h = as.Y }
-                    end
-                end
-            end
-        end
-    end
-    rect = best or defaultRect()
-    syncFx()
-    say(("Frame %dx%d - drag it over the canvas"):format(math.floor(rect.w), math.floor(rect.h)), Color3.fromRGB(150, 220, 255))
-end)
-
-manualBtn.MouseButton1Click:Connect(function()
-    rect = defaultRect()
-    syncFx()
-    say("Drag the green frame over the canvas", Color3.fromRGB(150, 220, 255))
-end)
-
---===== IMAGE =====
-local function urlenc(s)
-    return (s:gsub("[^%w%-%._~]", function(c) return string.format("%%%02X", c:byte()) end))
-end
-
-local UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
-
-local function fetch(u)
-    local rq = request or http_request or (syn and syn.request)
-    if rq then
-        local o, r = pcall(function()
-            return rq({ Url = u, Method = "GET", Headers = { ["User-Agent"] = UA, ["Accept"] = "image/*" } })
-        end)
-        if o and r and r.StatusCode == 200 and r.Body and #r.Body > 64 then return r.Body end
-    end
-    local o2, b = pcall(function() return game:HttpGet(u) end)
-    if o2 and type(b) == "string" and #b > 64 then return b end
-end
-
-local function kind(d)
-    if not d or #d < 40 then return "png" end
-    if d:sub(1, 4) == "\137PNG" then return "png" end
-    if d:byte(1) == 0xFF and d:byte(2) == 0xD8 then return "jpg" end
-    if d:sub(1, 4) == "GIF8" then return "gif" end
-    return "png"
-end
-
-local function loadImage(src)
-    src = (src or ""):gsub("%s+$", "")
-    if src == "" then
-        say("Paste an image URL first", Color3.fromRGB(255, 170, 120))
-        return
-    end
-    task.spawn(function()
-        say("Downloading...", Color3.fromRGB(150, 220, 255))
-        local d = fetch(src)
-        if not d then
-            local e = urlenc(src)
-            local proxies = {
-                "https://wsrv.nl/?url=" .. e .. "&output=png&w=512",
-                "https://images.weserv.nl/?url=" .. e .. "&output=png&w=512",
-                "https://api.allorigins.win/raw?url=" .. e,
-            }
-            for i, u in ipairs(proxies) do
-                say("Proxy " .. i .. "/3", Color3.fromRGB(150, 220, 255))
-                d = fetch(u)
-                if d then break end
-            end
-        end
-        if not d then
-            say("Download failed - save image as dmp.png in Delta", Color3.fromRGB(255, 150, 150))
-            return
-        end
-
-        local name = "dmp_img." .. kind(d)
-        local wf = pcall(function() writefile(name, d) end)
-        if not wf then say("writefile failed") return end
-        local gca, cid = pcall(function() return getcustomasset(name) end)
-        if not gca then say("getcustomasset failed") return end
-
-        local ei
-        pcall(function()
-            if AS.CreateEditableImageAsync and Content then
-                ei = AS.CreateEditableImageAsync(Content.fromUri(cid))
-            end
-        end)
-        if not ei then
-            pcall(function() ei = AS.CreateEditableImage({ Image = cid }) end)
-        end
-        if not ei then say("CreateEditableImage failed") return end
-        task.wait(0.6)
-
-        local w, h = math.floor(ei.Size.X), math.floor(ei.Size.Y)
-        if w < 8 or h < 8 then say("Image empty") return end
-
-        local pix, pt
-        for _, m in ipairs({ "ReadPixels", "readPixels", "GetPixels" }) do
-            local o, res = pcall(function() return ei[m](ei, Vector2.new(0, 0), Vector2.new(w, h)) end)
-            if o and res ~= nil then
-                local t = typeof(res)
-                local len = (t == "buffer") and buffer.len(res) or (t == "string" and #res) or (t == "table" and #res) or 0
-                if len >= w * h * 3 then
-                    pix, pt = res, t
-                    break
-                end
-            end
-        end
-        if not pix then say("ReadPixels failed") return end
-
-        local b0 = (pt == "table" and pix[0] ~= nil) and 1 or 0
-        local function at(o)
-            if pt == "buffer" then return buffer.readu8(pix, o) end
-            if pt == "string" then return pix:byte(o + 1) or 255 end
-            return pix[o + b0] or 255
-        end
-        local sc = (at(0) > 1.5) and (1 / 255) or 1
-        srcW, srcH = w, h
-        grayFull = table.create(w * h)
-        for y = 0, h - 1 do
-            for x = 0, w - 1 do
-                local o = (y * w + x) * 4
-                grayFull[y * w + x + 1] = (0.299 * at(o) + 0.587 * at(o + 1) + 0.114 * at(o + 2)) * sc
-            end
-        end
-        say(("Image ready %dx%d - press PRINT"):format(w, h))
-    end)
-end
-
---===== STROKES =====
-local function buildStrokes()
-    local strokes = {}
-    if not grayFull or not rect then return strokes end
-    local detail = math.clamp(math.floor(rect.w / 3), 32, 140)
-    local step = math.max(1, math.floor(srcW / detail))
-    local mw = math.max(2, math.floor(srcW / step))
-    local mh = math.max(2, math.floor(srcH / step))
-    local msk = table.create(mw * mh, 1)
-    for y = 0, mh - 1 do
-        local row = y * step * srcW
-        for x = 0, mw - 1 do
-            msk[y * mw + x + 1] = grayFull[row + x * step + 1]
-        end
-    end
-    local total = mw * mh
-    local solid = table.create(total, false)
-    for i = 1, total do solid[i] = msk[i] < CFG.thresh end
-
-    local maxPts = math.clamp(math.floor(rect.w * rect.h / 250), 800, 6000)
-    local sp = math.clamp(math.floor(math.sqrt(total / (2 * maxPts)) + 0.5), 1, 8)
-    local sx, sy = rect.w / (mw - 1), rect.h / (mh - 1)
-    local n = 0
-    local cur, lastX = nil, -99
-    for ry = 0, mh - 1, sp do
-        local flip = (math.floor(ry / sp) % 2) == 1
-        local from, to, st = 0, mw - 1, 1
-        if flip then from, to, st = mw - 1, 0, -1 end
-        local x = from
-        while (st > 0 and x <= to) or (st < 0 and x >= to) do
-            if solid[ry * mw + x + 1] then
-                if not cur or math.abs(x - lastX) > 6 then
-                    cur = {}
-                    strokes[#strokes + 1] = cur
-                end
-                cur[#cur + 1] = Vector2.new(rect.x + x * sx, rect.y + ry * sy)
-                n = n + 1
-                lastX = x
-                if n >= maxPts then return strokes end
-            else
-                lastX = -99
-            end
-            x = x + st
-        end
-    end
-    return strokes
-end
-
---===== INPUT =====
-local simMouseMove = {
-    function(p) VIM:SendMouseMoveEvent(p.X, p.Y) end,
-    function(p) VIM:SendMouseMoveEvent(p) end,
-}
-
-local function send(kind, p)
-    local px, py = p.X, p.Y
-    if CFG.input == "Exec" then
-        return pcall(function()
-            if kind == "down" then
-                if mousemoveabs then mousemoveabs(px, py) end
-                if mouse1press then mouse1press() end
-            elseif kind == "move" then
-                if mousemoveabs then mousemoveabs(px, py) end
-            elseif kind == "up" then
-                if mouse1release then mouse1release() end
-            end
-        end)
-    elseif CFG.input == "Touch" then
-        local st = Enum.UserInputState.Begin
-        if kind == "move" then st = Enum.UserInputState.Change elseif kind == "up" then st = Enum.UserInputState.End end
-        return pcall(function() VIM:SendTouchEvent(1, p, st) end)
-    end
-    if kind ~= "move" then
-        return pcall(function() VIM:SendMouseButtonEvent(px, py, 0, kind == "down", game, 0) end)
-    end
-    for _, f in ipairs(simMouseMove) do
-        if pcall(f, p) then return true end
-    end
-    return false
-end
-
---===== TEST DRAW (square) =====
-testBtn.MouseButton1Click:Connect(function()
-    if running then return end
-    if not rect then rect = defaultRect(); syncFx() end
-    say("Drawing test square...", Color3.fromRGB(150, 220, 255))
-    running = true
-    gui.Enabled = false
-    task.spawn(function()
-        local x0 = rect.x + rect.w / 2 - 40
-        local y0 = rect.y + rect.h / 2 - 40
-        local s = 80
-        local pts = {}
-        for i = 0, s do pts[#pts + 1] = Vector2.new(x0 + i, y0) end
-        for i = 0, s do pts[#pts + 1] = Vector2.new(x0 + s, y0 + i) end
-        for i = 0, s do pts[#pts + 1] = Vector2.new(x0 + s - i, y0 + s) end
-        for i = 0, s do pts[#pts + 1] = Vector2.new(x0, y0 + s - i) end
-        send("down", pts[1])
-        for i = 2, #pts do
-            if stopReq then break end
-            send("move", pts[i])
-            task.wait(0.005)
-        end
-        send("up", pts[#pts])
-        task.wait(0.1)
-        gui.Enabled = true
-        running = false
-        say("Square drawn? input OK", Color3.fromRGB(150, 255, 150))
-    end)
-end)
-
---===== PRINT =====
 printBtn.MouseButton1Click:Connect(function()
-    if running then return end
-    if not grayFull then
-        loadImage(url.Text)
-        return
-    end
-    if not rect then
-        rect = defaultRect()
-        syncFx()
-        say("Adjust frame then press PRINT", Color3.fromRGB(255, 190, 120))
-        return
-    end
-    local strokes = buildStrokes()
-    if #strokes < 3 then
-        say("Image empty - lower threshold", Color3.fromRGB(255, 170, 120))
-        return
-    end
-    running = true
-    stopReq = false
-    gui.Enabled = false
-    frameGui.Enabled = false
-    task.spawn(function()
-        for _, s in ipairs(strokes) do
-            if stopReq then break end
-            if #s > 0 then
-                send("down", s[1])
-                task.wait(CFG.delay * 1.5)
-                for i = 2, #s do
-                    if stopReq then break end
-                    send("move", s[i])
-                    task.wait(CFG.delay)
-                end
-                send("up", s[#s])
-                task.wait(CFG.delay)
-            end
-        end
-        running = false
-        gui.Enabled = true
-        frameGui.Enabled = true
-        say(stopReq and "Stopped" or "Done", Color3.fromRGB(150, 255, 150))
-    end)
+	local img, detail = getImage()
+	if not img then return end
+	log("Building...")
+	local drawing, packed, info = packFor(img, detail, skipWhite)
+	if not packed then
+		log("Could not fit image. Lower Detail (try 24-32).")
+		return
+	end
+	log(string.format("cmds=%d bytes=%d grid=%dx%d", info.cmds, info.bytes, info.cols, info.rows))
+	local c = drawing.commands[1]
+	if c then
+		print("[DMP] sample:", c.kind, c.size, c.color[1], c.color[2], c.color[3],
+			c.points[1], c.points[2], c.points[3], c.points[4])
+	end
 end)
 
-stopBtn.MouseButton1Click:Connect(function()
-    stopReq = true
+testBtn.MouseButton1Click:Connect(function()
+	local cmds = {
+		{
+			kind = "stroke", layer = 1, erase = false,
+			color = { 255, 40, 40 }, opacity = 1, size = 18,
+			length = 120,
+			points = { CW / 2 - 60, CH / 2, CW / 2 + 60, CH / 2 },
+			widths = { 115, 115 },
+		},
+	}
+	local drawing = makeDrawing(cmds)
+	if not codec or not codec.Pack then
+		log("Codec not found.")
+		return
+	end
+	local ok, packed = pcall(codec.Pack, drawing)
+	if not ok or typeof(packed) ~= "buffer" then
+		log("Pack failed: " .. tostring(packed))
+		return
+	end
+	fire(drawing, packed)
 end)
 
-say("Ready - v15")
-print("DMP v15 loaded")
-
+local busy = false
+drawBtn.MouseButton1Click:Connect(function()
+	if busy then return end
+	busy = true
+	local ok, err = pcall(function()
+		local img, detail = getImage()
+		if not img then return end
+		log("Building...")
+		local drawing, packed, info = packFor(img, detail, skipWhite)
+		if not packed then
+			log("Too big. Lower Detail and retry.")
+			return
+		end
+		log(string.format("cmds=%d bytes=%d grid=%dx%d", info.cmds, info.bytes, info.cols, info.rows))
+		fire(drawing, packed)
+	end)
+	if not ok then log("Error: " .. tostring(err)) end
+	busy = false
 end)
 
-if not ok then
-    showError(err)
-end
+print("[DMP] v" .. VERSION .. " loaded | canvas " .. CW .. "x" .. CH ..
+	" | remote=" .. (draft and draft:GetFullName() or "none") ..
+	" | codec=" .. (codec and "yes" or "no"))
