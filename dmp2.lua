@@ -1,4 +1,4 @@
--- DMP v13 — أزرار مضمونة الظهور + رقم إصدار في الرأس
+-- DMP v14 — English UI (Roblox fonts have no Arabic glyphs)
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local VIM = game:GetService("VirtualInputManager")
@@ -32,18 +32,12 @@ local function mk(class, props, parent)
     return o
 end
 
--- ============ القائمة ============
+-- ============ MENU ============
 local gui = Instance.new("ScreenGui")
 gui.ResetOnSpawn = false
 gui.IgnoreGuiInset = true
 gui.DisplayOrder = 9999
 gui.Parent = hud
-
--- الشاشة كلها عشان مستحيل يحصل كليبينج
-local bg = mk("Frame", {
-    Size = UDim2.new(1, 0, 1, 0),
-    BackgroundTransparency = 1,
-}, gui)
 
 local panel = mk("Frame", {
     Size = UDim2.fromOffset(310, 262),
@@ -51,10 +45,9 @@ local panel = mk("Frame", {
     BackgroundColor3 = Color3.fromRGB(22, 22, 30),
     BorderSizePixel = 1,
     BorderColor3 = Color3.fromRGB(70, 70, 100),
-}, bg)
+}, gui)
 mk("UICorner", { CornerRadius = UDim.new(0, 12) }, panel)
 
--- شريط العنوان (فيه رقم الإصدار)
 local bar = mk("Frame", {
     Size = UDim2.new(1, 0, 0, 36),
     BackgroundColor3 = Color3.fromRGB(36, 36, 52),
@@ -66,7 +59,7 @@ mk("TextLabel", {
     Size = UDim2.fromOffset(230, 36),
     Position = UDim2.fromOffset(10, 0),
     BackgroundTransparency = 1,
-    Text = "DMP v13",
+    Text = "DMP v14",
     TextColor3 = Color3.fromRGB(120, 220, 255),
     Font = Enum.Font.GothamBold,
     TextSize = 16,
@@ -96,13 +89,12 @@ local closeBtn = mk("TextButton", {
 })
 mk("UICorner", { CornerRadius = UDim.new(0, 6) }, closeBtn)
 
--- سطر الحالة
 local status = mk("TextLabel", {
     Size = UDim2.new(1, -16, 0, 24),
     Position = UDim2.fromOffset(8, 40),
     BackgroundColor3 = Color3.fromRGB(12, 12, 18),
     BorderSizePixel = 0,
-    Text = "v13 جاهز — الصق رابط واضغط اطبع",
+    Text = "v14 ready - paste URL then Print",
     TextColor3 = Color3.fromRGB(160, 255, 160),
     Font = Enum.Font.Gotham,
     TextSize = 11,
@@ -117,27 +109,26 @@ local function say(t, c)
     status.TextColor3 = c or Color3.fromRGB(160, 255, 160)
 end
 
--- مربع الرابط
 local urlBox = mk("TextBox", {
-    Size = UDim2.new(1, -54, 0, 34),
+    Size = UDim2.new(1, -58, 0, 34),
     Position = UDim2.fromOffset(8, 68),
     BackgroundColor3 = Color3.fromRGB(12, 12, 18),
     BorderSizePixel = 0,
     Text = "",
     TextColor3 = Color3.new(1, 1, 1),
     Font = Enum.Font.Gotham,
-    TextSize = 12,
-    PlaceholderText = "رابط صورة من جوجل...",
+    TextSize = 11,
+    PlaceholderText = "Image URL from Google...",
     ClearTextOnFocus = false,
     Parent = panel,
 })
 mk("UICorner", { CornerRadius = UDim.new(0, 6) }, urlBox)
 
 local pasteBtn = mk("TextButton", {
-    Size = UDim2.fromOffset(46, 34),
-    Position = UDim2.new(1, -52, 0, 68),
+    Size = UDim2.fromOffset(50, 34),
+    Position = UDim2.new(1, -56, 0, 68),
     BackgroundColor3 = Color3.fromRGB(70, 90, 150),
-    Text = "لصق",
+    Text = "Paste",
     TextColor3 = Color3.new(1, 1, 1),
     Font = Enum.Font.GothamBold,
     TextSize = 13,
@@ -145,12 +136,11 @@ local pasteBtn = mk("TextButton", {
 })
 mk("UICorner", { CornerRadius = UDim.new(0, 6) }, pasteBtn)
 
--- زر الطباعة الكبير
 local printBtn = mk("TextButton", {
     Size = UDim2.new(1, -16, 0, 46),
     Position = UDim2.fromOffset(8, 106),
     BackgroundColor3 = Color3.fromRGB(30, 150, 70),
-    Text = "اطبع الصورة",
+    Text = "PRINT IMAGE",
     TextColor3 = Color3.new(1, 1, 1),
     Font = Enum.Font.GothamBold,
     TextSize = 18,
@@ -158,29 +148,25 @@ local printBtn = mk("TextButton", {
 })
 mk("UICorner", { CornerRadius = UDim.new(0, 10) }, printBtn)
 
--- أزرار الصفين
 local function rowBtn(t, x, y, w, col)
-    return mk("TextButton", {
+    local b = mk("TextButton", {
         Size = UDim2.fromOffset(w, 40),
         Position = UDim2.fromOffset(x, y),
         BackgroundColor3 = col,
         Text = t,
         TextColor3 = Color3.new(1, 1, 1),
         Font = Enum.Font.GothamBold,
-        TextSize = 15,
+        TextSize = 14,
         Parent = panel,
     })
+    mk("UICorner", { CornerRadius = UDim.new(0, 8) }, b)
+    return b
 end
-local autoBtn = rowBtn("تلقائي", 8, 156, 147, Color3.fromRGB(40, 95, 130))
-local manualBtn = rowBtn("يدوي", 163, 156, 139, Color3.fromRGB(75, 65, 155))
-local drawBtn = rowBtn("رسم تجريبي", 8, 200, 147, Color3.fromRGB(160, 105, 40))
-local stopBtn = rowBtn("ايقاف", 163, 200, 139, Color3.fromRGB(150, 45, 45))
-mk("UICorner", { CornerRadius = UDim.new(0, 8) }, autoBtn)
-mk("UICorner", { CornerRadius = UDim.new(0, 8) }, manualBtn)
-mk("UICorner", { CornerRadius = UDim.new(0, 8) }, drawBtn)
-mk("UICorner", { CornerRadius = UDim.new(0, 8) }, stopBtn)
+local autoBtn = rowBtn("AUTO-DETECT", 8, 156, 147, Color3.fromRGB(40, 95, 130))
+local manualBtn = rowBtn("MANUAL", 163, 156, 139, Color3.fromRGB(75, 65, 155))
+local drawBtn = rowBtn("TEST DRAW", 8, 200, 147, Color3.fromRGB(160, 105, 40))
+local stopBtn = rowBtn("STOP", 163, 200, 139, Color3.fromRGB(150, 45, 45))
 
--- إعدادات متقدمة (تختفي/تظهر)
 local adv = mk("Frame", {
     Size = UDim2.new(1, -16, 0, 60),
     Position = UDim2.fromOffset(8, 246),
@@ -192,7 +178,7 @@ local modeBtn = mk("TextButton", {
     Size = UDim2.fromOffset(138, 30),
     Position = UDim2.fromOffset(0, 0),
     BackgroundColor3 = Color3.fromRGB(85, 65, 140),
-    Text = "الوضع: طبع",
+    Text = "Mode: Print",
     TextColor3 = Color3.new(1,1,1),
     Font = Enum.Font.GothamBold,
     TextSize = 12,
@@ -203,7 +189,7 @@ local inBtn = mk("TextButton", {
     Size = UDim2.fromOffset(150, 30),
     Position = UDim2.fromOffset(140, 0),
     BackgroundColor3 = Color3.fromRGB(50, 50, 75),
-    Text = "إدخال: " .. CFG.input,
+    Text = "Input: " .. CFG.input,
     TextColor3 = Color3.new(1,1,1),
     Font = Enum.Font.GothamBold,
     TextSize = 12,
@@ -214,31 +200,27 @@ local thrVal = mk("TextLabel", {
     Size = UDim2.fromOffset(160, 28),
     Position = UDim2.fromOffset(0, 32),
     BackgroundTransparency = 1,
-    Text = "الحساسية: 0.55",
+    Text = "Threshold: 0.55",
     TextColor3 = Color3.fromRGB(180, 180, 210),
     Font = Enum.Font.Gotham,
     TextSize = 11,
     TextXAlignment = Enum.TextXAlignment.Left,
     Parent = adv,
 })
-local function thrBtn(t, x)
-    local b = mk("TextButton", {
-        Size = UDim2.fromOffset(44, 24),
-        Position = UDim2.fromOffset(x, 32),
-        BackgroundColor3 = Color3.fromRGB(60, 60, 85),
-        Text = t,
-        TextColor3 = Color3.new(1,1,1),
-        Font = Enum.Font.GothamBold,
-        TextSize = 14,
-        Parent = adv,
-    })
-    mk("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
-    return b
-end
-local thrMinus = thrBtn("-", 200)
-local thrPlus = thrBtn("+", 248)
+local thrMinus = mk("TextButton", {
+    Size = UDim2.fromOffset(44, 24), Position = UDim2.fromOffset(196, 32),
+    BackgroundColor3 = Color3.fromRGB(60, 60, 85), Text = "-",
+    TextColor3 = Color3.new(1,1,1), Font = Enum.Font.GothamBold, TextSize = 14, Parent = adv,
+})
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, thrMinus)
+local thrPlus = mk("TextButton", {
+    Size = UDim2.fromOffset(44, 24), Position = UDim2.fromOffset(244, 32),
+    BackgroundColor3 = Color3.fromRGB(60, 60, 85), Text = "+",
+    TextColor3 = Color3.new(1,1,1), Font = Enum.Font.GothamBold, TextSize = 14, Parent = adv,
+})
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, thrPlus)
 
--- سحب القائمة
+-- drag panel
 do
     local drag = false
     bar.InputBegan:Connect(function(i)
@@ -255,10 +237,7 @@ do
     end)
 end
 
--- أزرار القفل
-closeBtn.MouseButton1Click:Connect(function()
-    gui:Destroy()
-end)
+closeBtn.MouseButton1Click:Connect(function() gui:Destroy() end)
 gearBtn.MouseButton1Click:Connect(function()
     adv.Visible = not adv.Visible
     panel.Size = UDim2.fromOffset(310, adv.Visible and 320 or 262)
@@ -267,31 +246,31 @@ pasteBtn.MouseButton1Click:Connect(function()
     local ok, t = pcall(function() return getclipboard() end)
     if ok and type(t) == "string" and t ~= "" then
         urlBox.Text = t:gsub("%s+$", "")
-        say("الرابط اتلصق")
+        say("URL pasted")
     else
-        say("الحافظة فاضية", Color3.fromRGB(255, 170, 120))
+        say("Clipboard empty", Color3.fromRGB(255, 170, 120))
     end
 end)
 modeBtn.MouseButton1Click:Connect(function()
     CFG.mode = (CFG.mode == "Print") and "Line" or "Print"
-    modeBtn.Text = "الوضع: " .. (CFG.mode == "Print" and "طبع" or "خطوط")
+    modeBtn.Text = "Mode: " .. CFG.mode
 end)
 inBtn.MouseButton1Click:Connect(function()
     local o = { "Touch", "Mouse", "Exec" }
     local i = table.find(o, CFG.input) or 1
     CFG.input = o[(i % #o) + 1]
-    inBtn.Text = "إدخال: " .. CFG.input
+    inBtn.Text = "Input: " .. CFG.input
 end)
 thrMinus.MouseButton1Click:Connect(function()
     CFG.thresh = math.max(0.15, CFG.thresh - 0.05)
-    thrVal.Text = ("الحساسية: %.2f"):format(CFG.thresh)
+    thrVal.Text = ("Threshold: %.2f"):format(CFG.thresh)
 end)
 thrPlus.MouseButton1Click:Connect(function()
     CFG.thresh = math.min(0.9, CFG.thresh + 0.05)
-    thrVal.Text = ("الحساسية: %.2f"):format(CFG.thresh)
+    thrVal.Text = ("Threshold: %.2f"):format(CFG.thresh)
 end)
 
--- ============ الإطار الأخضر ============
+-- ============ GREEN FRAME ============
 local fxGui = Instance.new("ScreenGui")
 fxGui.IgnoreGuiInset = true
 fxGui.DisplayOrder = 9998
@@ -380,13 +359,13 @@ UIS.InputEnded:Connect(function(i)
     end
 end)
 
--- ============ تلقائي ============
+-- ============ AUTO ============
 local function lightColor(c)
     local _, s, v = c:ToHSV()
     return s < 0.35 and v > 0.7
 end
 autoBtn.MouseButton1Click:Connect(function()
-    say("بحث تلقائي...", Color3.fromRGB(150, 220, 255))
+    say("Scanning...", Color3.fromRGB(150, 220, 255))
     local best, bestArea = nil, 0
     for _, o in ipairs(plr.PlayerGui:GetDescendants()) do
         if o:IsA("Frame") or o:IsA("ImageLabel") then
@@ -401,23 +380,19 @@ autoBtn.MouseButton1Click:Connect(function()
             end
         end
     end
-    if best then
-        rect = best
-    else
-        rect = { x = math.max(10, math.floor(vp.X/2)-280), y = math.max(90, math.floor(vp.Y/2)-180), w = 560, h = 360 }
-    end
+    if best then rect = best
+    else rect = { x = math.max(10, math.floor(vp.X/2)-280), y = math.max(90, math.floor(vp.Y/2)-180), w = 560, h = 360 } end
     syncFx()
-    say(("الإطار %d×%d — اسحبه فوق اللوحة وكبّره"):format(math.floor(rect.w), math.floor(rect.h)), Color3.fromRGB(150, 220, 255))
+    say(("Frame %dx%d - drag it over the canvas"):format(math.floor(rect.w), math.floor(rect.h)), Color3.fromRGB(150, 220, 255))
 end)
 
--- ============ يدوي ============
 manualBtn.MouseButton1Click:Connect(function()
     rect = { x = math.max(10, math.floor(vp.X/2)-280), y = math.max(90, math.floor(vp.Y/2)-180), w = 560, h = 360 }
     syncFx()
-    say("اسحب الإطار فوق اللوحة وكبّره من الزوايا", Color3.fromRGB(150, 220, 255))
+    say("Drag the green frame over the canvas", Color3.fromRGB(150, 220, 255))
 end)
 
--- ============ تحميل الصورة ============
+-- ============ IMAGE LOADING ============
 local function urlenc(s)
     return (s:gsub("[^%w%-%._~]", function(c) return string.format("%%%02X", c:byte()) end))
 end
@@ -444,9 +419,9 @@ end
 
 local function loadImg(src)
     src = (src or ""):gsub("%s+$", "")
-    if src == "" then say("الصق رابط صورة الأول", Color3.fromRGB(255, 170, 120)) return end
+    if src == "" then say("Paste an image URL first", Color3.fromRGB(255, 170, 120)) return end
     task.spawn(function()
-        say("جاري تحميل الصورة...", Color3.fromRGB(150, 220, 255))
+        say("Loading image...", Color3.fromRGB(150, 220, 255))
         local d = fetchUrl(src)
         if not d then
             local e = urlenc(src)
@@ -456,20 +431,20 @@ local function loadImg(src)
                 "https://api.allorigins.win/raw?url=" .. e,
             }
             for i, u in ipairs(proxies) do
-                say(("بروكسي %d/3..."):format(i), Color3.fromRGB(150, 220, 255))
+                say(("Proxy %d/3..."):format(i), Color3.fromRGB(150, 220, 255))
                 d = fetchUrl(u)
                 if d then break end
             end
         end
         if not d then
-            say("مقدرش أجيب الصورة — نزّلها باسم dmp.png في مجلد Delta", Color3.fromRGB(255, 150, 150))
+            say("Cant fetch - save image as dmp.png in Delta", Color3.fromRGB(255, 150, 150))
             return
         end
         local ext = magic(d)
         local wf = pcall(function() writefile("dmp_img." .. ext, d) end)
-        if not wf then say("فشل حفظ الملف") return end
+        if not wf then say("Write failed") return end
         local gca, cid = pcall(function() return getcustomasset("dmp_img." .. ext) end)
-        if not gca then say("getcustomasset فشل") return end
+        if not gca then say("getcustomasset failed") return end
         local ei
         pcall(function()
             if AS.CreateEditableImageAsync and Content then
@@ -477,11 +452,11 @@ local function loadImg(src)
             end
         end)
         if not ei then pcall(function() ei = AS.CreateEditableImage({ Image = cid }) end) end
-        if not ei then say("فشل إنشاء الصورة") return end
+        if not ei then say("Image create failed") return end
         task.wait(0.5)
         local sz = ei.Size
         local w, h = math.floor(sz.X), math.floor(sz.Y)
-        if w < 8 or h < 8 then say("الصورة فاضية أو مرفوضة") return end
+        if w < 8 or h < 8 then say("Image empty or rejected") return end
         local pix
         for _, name in ipairs({ "ReadPixels", "readPixels", "GetPixels" }) do
             local ok, res = pcall(function() return ei[name](ei, Vector2.new(0, 0), Vector2.new(w, h)) end)
@@ -491,7 +466,7 @@ local function loadImg(src)
                 if len >= w * h * 3 then pix = res; break end
             end
         end
-        if not pix then say("مقدرش أقرأ البكسلات") return end
+        if not pix then say("Cant read pixels") return end
         local t = typeof(pix)
         local b0 = (t == "table" and pix[0] ~= nil) and 1 or 0
         local function at(o)
@@ -512,11 +487,11 @@ local function loadImg(src)
                 grayFull[y * w + x + 1] = 0.299 * r + 0.587 * g + 0.114 * bl
             end
         end
-        say(("الصورة جاهزة %d×%d — اضغط اطبع"):format(w, h))
+        say(("Image ready %dx%d - press PRINT"):format(w, h))
     end)
 end
 
--- ============ بناء الخطوط ============
+-- ============ STROKES ============
 local function buildStrokes()
     local strokes = {}
     if not grayFull or not rect then return strokes end
@@ -564,7 +539,7 @@ local function buildStrokes()
     return strokes
 end
 
--- ============ الإدخال ============
+-- ============ INPUT ============
 local function send(kind, p)
     pcall(function()
         if CFG.input == "Touch" then
@@ -583,11 +558,11 @@ local function send(kind, p)
     end)
 end
 
--- ============ رسم تجريبي ============
+-- ============ TEST DRAW ============
 drawBtn.MouseButton1Click:Connect(function()
     if running then return end
     if not rect then rect = { x = math.max(10, math.floor(vp.X/2)-200), y = math.max(90, math.floor(vp.Y/2)-150), w = 400, h = 300 }; syncFx() end
-    say("بتجرب خط عريض...", Color3.fromRGB(150, 220, 255))
+    say("Drawing test line...", Color3.fromRGB(150, 220, 255))
     running = true
     gui.Enabled = false
     task.spawn(function()
@@ -601,11 +576,11 @@ drawBtn.MouseButton1Click:Connect(function()
         task.wait(0.1)
         gui.Enabled = true
         running = false
-        say("لو ظهر خط أسود → الإدخال شغال")
+        say("Black line appeared? input OK")
     end)
 end)
 
--- ============ طبع ============
+-- ============ PRINT ============
 printBtn.MouseButton1Click:Connect(function()
     if running then return end
     if not grayFull then
@@ -615,12 +590,12 @@ printBtn.MouseButton1Click:Connect(function()
     if not rect then
         rect = { x = math.max(10, math.floor(vp.X/2)-280), y = math.max(90, math.floor(vp.Y/2)-180), w = 560, h = 360 }
         syncFx()
-        say("ظبط الإطار ثم اضغط اطبع تاني", Color3.fromRGB(255, 190, 120))
+        say("Adjust frame then press PRINT again", Color3.fromRGB(255, 190, 120))
         return
     end
     local strokes = buildStrokes()
     if #strokes < 3 then
-        say("الصورة فاضية — خفّض الحساسية من ⚙", Color3.fromRGB(255, 170, 120))
+        say("Image empty - lower threshold", Color3.fromRGB(255, 170, 120))
         return
     end
     running = true
@@ -645,11 +620,10 @@ printBtn.MouseButton1Click:Connect(function()
         running = false
         gui.Enabled = true
         fxGui.Enabled = true
-        say(stopReq and "اتوقف" or "تم الرسم")
+        say(stopReq and "Stopped" or "Done drawing")
     end)
 end)
 
 stopBtn.MouseButton1Click:Connect(function() stopReq = true end)
 
-print("DMP v13 loaded")
-say("v13 جاهز — الصق رابط واضغط اطبع")
+print("DMP v14 loaded")
