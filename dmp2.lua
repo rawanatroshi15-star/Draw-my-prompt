@@ -17,9 +17,15 @@
      (MaxCommands = 6000), so a real pixel-by-pixel print is impossible;
      PRINT gets as close as that cap allows.
   Everything else (Quality, Area, instance capture, Append API...) is v5.6.
+  v5.8 NEW "HUMAN" button: draws like a person, not a printer.
+   * area by area, random sweep direction (down / up / left->right / right->left),
+     zig-zag stroke direction, slightly wobbly strokes with varying pressure/size
+   * uneven rhythm (bursts + short pauses) spread over the TOTAL time you pick
+     (Time button: click -> done, image prep included). STOP cancels at any moment.
+   * Cap button = max strokes (lower = calmer, longer brush strokes)
 =========================================================]]
 
-local VERSION = "5.7"
+local VERSION = "5.8"
 local MAXDETAIL = 240
 local new = Instance.new
 local Players = game:GetService("Players")
@@ -342,6 +348,7 @@ local FALLBACK = {
 }
 
 local ours = setmetatable({}, { __mode = "k" })
+local rng = Random.new()
 local tplCache = nil
 
 local function copyShallow(t)
@@ -400,7 +407,45 @@ local function clampY(y)
 	return y
 end
 
-local function makeStroke(tpl, x1, y, x2, r, g, b, size)
+-- list of {x, y} from any of the three point formats the game may use
+local function flatPts(p)
+	local out = {}
+	if type(p) ~= "table" then return out end
+	if typeof(p[1]) == "Vector2" then
+		for i, v in ipairs(p) do out[i] = { v.X, v.Y } end
+	elseif type(p[1]) == "table" then
+		for i, v in ipairs(p) do out[i] = { v[1], v[2] } end
+	else
+		for i = 1, #p - 1, 2 do out[#out + 1] = { p[i], p[i + 1] } end
+	end
+	return out
+end
+
+-- does the game's "length" mean the whole path length ("path") or the x extent ("dx")?
+-- learned from YOUR real stroke; nil = unknown (then only 2-point strokes are used)
+local lenMode, lenModeFor = nil, nil
+local function inferLenMode(tpl)
+	if lenModeFor == tpl then return lenMode end
+	lenModeFor, lenMode = tpl, nil
+	local pts = flatPts(tpl.points)
+	if #pts >= 3 and type(tpl.length) == "number" then
+		local path = 0
+		for i = 2, #pts do
+			path = path + math.sqrt((pts[i][1] - pts[i - 1][1]) ^ 2 + (pts[i][2] - pts[i - 1][2]) ^ 2)
+		end
+		local dx = math.abs(pts[#pts][1] - pts[1][1])
+		if path > 1 then
+			local ep = math.abs(tpl.length - path) / path
+			local ed = math.abs(tpl.length - dx) / math.max(dx, 1)
+			if ep <= 0.25 and ep <= ed then lenMode = "path"
+			elseif ed <= 0.25 then lenMode = "dx" end
+		end
+	end
+	return lenMode
+end
+
+-- generic stroke builder: pts = { {x,y}, {x,y}, ... } in drawing order
+local function buildCmd(tpl, pts, r, g, b, size, human)
 	local cmd = {}
 	for k, v in pairs(tpl) do
 		local ty = type(v)
@@ -410,9 +455,26 @@ local function makeStroke(tpl, x1, y, x2, r, g, b, size)
 	if cmd.erase ~= nil then cmd.erase = false end
 	-- opacity is intentionally NOT overridden: it keeps the scale the game uses
 
-	x1, x2, y = clampX(x1), clampX(x2), clampY(y)
+	local P = {}
+	for _, p in ipairs(pts) do
+		local x, y = clampX(p[1]), clampY(p[2])
+		local q = P[#P]
+		if not q or q[1] ~= x or q[2] ~= y then P[#P + 1] = { x, y } end
+	end
+	if #P == 0 then P[1] = { 0, 0 } end
+	if #P == 1 then P[2] = { P[1][1], P[1][2] } end
+
 	cmd.size = math.max(1, math.floor(size + 0.5))
-	cmd.length = math.max(1, x2 - x1)
+	local len
+	if #P == 2 or inferLenMode(tpl) == "dx" then
+		len = math.abs(P[#P][1] - P[1][1])
+	else
+		len = 0
+		for i = 2, #P do
+			len = len + math.sqrt((P[i][1] - P[i - 1][1]) ^ 2 + (P[i][2] - P[i - 1][2]) ^ 2)
+		end
+	end
+	cmd.length = math.max(1, math.floor(len + 0.5))
 
 	local unit = false
 	if type(tpl.color) == "table" then
@@ -431,13 +493,13 @@ local function makeStroke(tpl, x1, y, x2, r, g, b, size)
 	local p = tpl.points
 	local nested = type(p) == "table" and type(p[1]) == "table"
 	local vec = type(p) == "table" and typeof(p[1]) == "Vector2"
-	if vec then
-		cmd.points = { Vector2.new(x1, y), Vector2.new(x2, y) }
-	elseif nested then
-		cmd.points = { { x1, y }, { x2, y } }
-	else
-		cmd.points = { x1, y, x2, y }
+	local out = {}
+	for _, q in ipairs(P) do
+		if vec then out[#out + 1] = Vector2.new(q[1], q[2])
+		elseif nested then out[#out + 1] = { q[1], q[2] }
+		else out[#out + 1] = q[1]; out[#out + 1] = q[2] end
 	end
+	cmd.points = out
 
 	if type(tpl.widths) == "table" then
 		-- v5.7: full width (255) so the brush really is `size` wide (no gaps between cells)
@@ -445,10 +507,23 @@ local function makeStroke(tpl, x1, y, x2, r, g, b, size)
 		for _, w in pairs(tpl.widths) do
 			if type(w) == "number" and w > wv then wv = w end
 		end
-		cmd.widths = { wv, wv }
+		local ws = {}
+		for i = 1, #P do
+			local m = 1
+			if human then
+				-- pressure: lighter at both ends, small random variation in between
+				m = (i == 1 or i == #P) and 0.9 or (0.95 + 0.05 * rng:NextNumber())
+			end
+			ws[i] = math.max(1, math.floor(wv * m + 0.5))
+		end
+		cmd.widths = ws
 	end
 	ours[cmd] = true
 	return cmd
+end
+
+local function makeStroke(tpl, x1, y, x2, r, g, b, size)
+	return buildCmd(tpl, { { x1, y }, { x2, y } }, r, g, b, size, false)
 end
 
 --=========================================================
@@ -1169,7 +1244,7 @@ local function sampleGrid(img, cols, rows, skipWhite, Q)
 end
 
 -- horizontal runs of similar color -> strokes (cheap: can be redone with a new tol)
-local function makeRuns(img, grid, cols, rows, Q, tol)
+local function makeRuns(img, grid, cols, rows, Q, tol, human)
 	local tpl = template()
 	local ox, oy, rw, rh = region(img)
 	local cw, chh = rw / cols, rh / rows
@@ -1213,7 +1288,12 @@ local function makeRuns(img, grid, cols, rows, Q, tol)
 					local mid = (left + right) / 2
 					x1, x2 = mid, mid
 				end
-				cmds[#cmds + 1] = makeStroke(tpl, x1, y, x2, r, g, b, size)
+				if human then
+					cmds[#cmds + 1] = { x1 = x1, x2 = x2, y = y, r = r, g = g, b = b, size = size,
+						gy = gy, chh = chh, cx = (x1 + x2) / 2, len = x2 - x1 }
+				else
+					cmds[#cmds + 1] = makeStroke(tpl, x1, y, x2, r, g, b, size)
+				end
 				gx = gx + 1
 			end
 		end
@@ -1236,9 +1316,11 @@ end
 --   pack failed  : d, nil, info, packError
 --   failure      : nil, nil, info|nil, reason
 -- auto (or detail <= 0): start from the finest grid and shrink until it fits the game's caps
-local function fit(img, detail, skipWhite, auto)
+local function fit(img, detail, skipWhite, auto, opts)
 	local Q = QUALITY[qIdx]
 	local maxC, maxB = limits()
+	local human = opts and opts.human
+	if opts and opts.cap then maxC = math.min(maxC, opts.cap) end
 	local cols
 	if auto or detail <= 0 then
 		auto = true
@@ -1257,12 +1339,13 @@ local function fit(img, detail, skipWhite, auto)
 			grid = sampleGrid(img, cols, rows, skipWhite, Q)
 			gridCols = cols
 		end
-		local cmds = makeRuns(img, grid, cols, rows, Q, tol)
+		local cmds = makeRuns(img, grid, cols, rows, Q, tol, human)
 		if #cmds == 0 then return nil, nil, nil, "nothing to draw" end
 		last = { cols = cols, rows = rows, cmds = #cmds, tol = tol, quality = Q.name,
 			area = AREAS[areaIdx].name, auto = auto }
 		local shrink = 0.85
 		if #cmds <= maxC then
+			if human then return cmds, nil, last end
 			local d = newDrawing(cmds)
 			local buf, perr = tryPack(d)
 			last.bytes = buf and buffer.len(buf) or 0
@@ -1305,7 +1388,7 @@ do
 end
 
 local main = new("Frame")
-main.Size = UDim2.fromOffset(304, 332)
+main.Size = UDim2.fromOffset(304, 368)
 main.Position = UDim2.new(0, 20, 0, 90)
 main.BackgroundColor3 = Color3.fromRGB(22, 22, 26)
 main.BorderSizePixel = 0
@@ -1502,10 +1585,10 @@ local probeBtn = mkBtn("PROBE",      0.75, 0.25, 176, Color3.fromRGB(110, 70, 70
 
 logLbl = new("TextLabel")
 logLbl.Size = UDim2.new(1, -20, 0, 108)
-logLbl.Position = UDim2.new(0, 10, 0, 214)
+logLbl.Position = UDim2.new(0, 10, 0, 250)
 logLbl.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
 logLbl.BorderSizePixel = 0
-logLbl.Text = "Ready. 1) draw ONE stroke in the game  2) RE-HOOK  3) paste URL  4) PRINT (finest) or DRAW (your Detail)"
+logLbl.Text = "Ready. 1) draw ONE (dragged) stroke in the game  2) RE-HOOK  3) paste URL  4) HUMAN (looks hand-drawn) / PRINT / DRAW"
 logLbl.TextColor3 = Color3.fromRGB(160, 200, 255)
 logLbl.Font = Enum.Font.Code
 logLbl.TextSize = 10
@@ -1830,6 +1913,277 @@ end
 
 printBtn.MouseButton1Click:Connect(function() runJob(true) end)
 drawBtn.MouseButton1Click:Connect(function() runJob(false) end)
+
+--=========================================================
+-- 10) HUMAN MODE (v5.8)
+--     Draws like a person: tile by tile, random sweep direction per area
+--     (top->bottom, bottom->top, left->right, right->left), zig-zag stroke
+--     direction, slightly wobbly brush strokes with varying pressure, and an
+--     irregular rhythm (bursts + short pauses) spread over the time you choose.
+--=========================================================
+do
+	local TOTALS = { 45, 60, 80, 90, 120 }
+	local timeIdx = 3
+	local CAPS = {
+		{ n = 1200, name = "1200" }, { n = 2200, name = "2200" },
+		{ n = 3500, name = "3500" }, { n = math.huge, name = "MAX" },
+	}
+	local capIdx = 2
+	local curvy = true
+	local humanBusy, humanCancel = false, false
+
+	local humanBtn = mkBtn("", 0, 0.31, 214, Color3.fromRGB(30, 140, 110))
+	local timeBtn  = mkBtn("", 0.31, 0.23, 214, Color3.fromRGB(70, 80, 110))
+	local capBtn   = mkBtn("", 0.54, 0.23, 214, Color3.fromRGB(95, 80, 120))
+	local shapeBtn = mkBtn("", 0.77, 0.23, 214, Color3.fromRGB(90, 100, 80))
+
+	local function paint()
+		humanBtn.Text = humanBusy and "STOP" or "HUMAN"
+		humanBtn.BackgroundColor3 = humanBusy and Color3.fromRGB(170, 60, 60) or Color3.fromRGB(30, 140, 110)
+		timeBtn.Text = "Time: " .. TOTALS[timeIdx] .. "s"
+		capBtn.Text = "Cap: " .. CAPS[capIdx].name
+		shapeBtn.Text = curvy and "Shape: CURVY" or "Shape: LINE"
+	end
+	paint()
+
+	timeBtn.MouseButton1Click:Connect(function()
+		timeIdx = timeIdx % #TOTALS + 1
+		paint()
+		log("Time = " .. TOTALS[timeIdx] .. "s TOTAL from the click (image prep + drawing). Drawing speed adapts to it.")
+	end)
+	capBtn.MouseButton1Click:Connect(function()
+		capIdx = capIdx % #CAPS + 1
+		paint()
+		log("Cap = max strokes in HUMAN mode. Lower = longer, calmer, more hand-made strokes; higher = more detail.")
+	end)
+	shapeBtn.MouseButton1Click:Connect(function()
+		curvy = not curvy
+		paint()
+		log(curvy and "Shape CURVY: wobbly multi-point brush strokes (falls back to LINE by itself if the game refuses them)."
+			or "Shape LINE: two-point strokes (slightly slanted).")
+	end)
+
+	-- per-stroke random look (decided once, so the fallback stroke matches)
+	local function finalize(s)
+		s.size2 = s.size * (0.93 + 0.14 * rng:NextNumber())
+		s.y0 = s.y + (rng:NextNumber() - 0.5) * 0.22 * s.chh
+		s.slant = (rng:NextNumber() - 0.5) * 0.3 * s.chh
+	end
+
+	local function straight(tpl, s)
+		local a, b = { s.x1, s.y0 }, { s.x2, s.y0 + s.slant }
+		local pts = s.rev and { b, a } or { a, b }
+		return buildCmd(tpl, pts, s.r, s.g, s.b, s.size2, false)
+	end
+
+	local function curved(tpl, s)
+		local len = s.x2 - s.x1
+		if len < 14 or not inferLenMode(tpl) then return straight(tpl, s) end
+		local step = 9 + rng:NextNumber() * 10
+		local n = math.max(3, math.floor(len / step) + 1)
+		local amp = math.max(0.5, 0.16 * s.chh)
+		local pts, yy = {}, s.y0
+		for i = 1, n do
+			local x = s.x1 + len * (i - 1) / (n - 1)
+			if i > 1 and i < n then x = x + (rng:NextNumber() - 0.5) * step * 0.3 end
+			yy = math.clamp(yy + (rng:NextNumber() - 0.5) * amp * 1.3, s.y0 - amp, s.y0 + amp)
+			pts[i] = { x, yy }
+		end
+		if s.rev then
+			local rv = {}
+			for i = #pts, 1, -1 do rv[#rv + 1] = pts[i] end
+			pts = rv
+		end
+		return buildCmd(tpl, pts, s.r, s.g, s.b, s.size2, true)
+	end
+
+	-- area by area, random sweep direction inside each area
+	local function orderHuman(specs)
+		local W, H = CANVAS.w, CANVAS.h
+		local tcols = math.max(2, math.floor(W / 170 + 0.5))
+		local trows = math.max(2, math.floor(H / 150 + 0.5))
+		local tiles = {}
+		for _, s in ipairs(specs) do
+			local tx = math.clamp(math.floor(s.cx / W * tcols), 0, tcols - 1)
+			local ty = math.clamp(math.floor(s.y / H * trows), 0, trows - 1)
+			local key = ty * tcols + tx
+			local t = tiles[key]
+			if not t then
+				t = { tx = tx, ty = ty, list = {} }
+				tiles[key] = t
+			end
+			t.list[#t.list + 1] = s
+		end
+		local pool = {}
+		for _, t in pairs(tiles) do pool[#pool + 1] = t end
+		if #pool == 0 then return {} end
+
+		-- wander from area to area (mostly to a neighbour, sometimes jump)
+		local order = {}
+		local cur = table.remove(pool, rng:NextInteger(1, #pool))
+		order[1] = cur
+		while #pool > 0 do
+			local c = cur
+			table.sort(pool, function(a, b)
+				local da = (a.tx - c.tx) ^ 2 + (a.ty - c.ty) ^ 2
+				local db = (b.tx - c.tx) ^ 2 + (b.ty - c.ty) ^ 2
+				return da < db
+			end)
+			local k = (#pool >= 2 and rng:NextNumber() < 0.3) and 2 or 1
+			cur = table.remove(pool, k)
+			order[#order + 1] = cur
+		end
+
+		local result = {}
+		for _, t in ipairs(order) do
+			local mode = rng:NextInteger(1, 4)   -- 1 down, 2 up, 3 right, 4 left
+			local flip = rng:NextNumber() < 0.5
+			for _, s in ipairs(t.list) do
+				local noise = rng:NextNumber() - 0.5
+				if mode == 1 or mode == 2 then
+					s.rev = ((s.gy % 2) == 1) ~= flip          -- zig-zag like a hand filling an area
+					local dirSign = s.rev and -1 or 1
+					local row = (mode == 1) and s.gy or -s.gy
+					s.k = row + noise * 1.6 + dirSign * (s.cx / W - 0.5) * 0.9
+				elseif mode == 3 then
+					s.rev = rng:NextNumber() < 0.2
+					s.k = s.cx + noise * 34
+				else
+					s.rev = rng:NextNumber() >= 0.2
+					s.k = -s.cx + noise * 34
+				end
+			end
+			table.sort(t.list, function(a, b) return a.k < b.k end)
+			for _, s in ipairs(t.list) do
+				finalize(s)
+				result[#result + 1] = s
+			end
+		end
+		return result
+	end
+
+	-- when each stroke should appear: uneven speed, long strokes take longer, short pauses
+	local function buildTimes(items, drawT)
+		local n = #items
+		local w, total, speed = {}, 0, 1
+		for i = 1, n do
+			if i % 40 == 1 then speed = math.clamp(speed + (rng:NextNumber() - 0.5) * 0.7, 0.55, 1.7) end
+			local wi = (0.5 + math.min(items[i].len, 160) / 60) * (0.6 + 0.9 * rng:NextNumber()) / speed
+			w[i] = wi
+			total = total + wi
+		end
+		local pauseAt, pauseTotal = {}, 0
+		for _ = 1, math.floor(drawT / 11) do
+			local idx = rng:NextInteger(math.max(1, math.floor(n * 0.04)), math.max(1, n))
+			local d = 0.35 + rng:NextNumber() * 1.1
+			pauseAt[idx] = (pauseAt[idx] or 0) + d
+			pauseTotal = pauseTotal + d
+		end
+		local pscale = 1
+		if pauseTotal > drawT * 0.14 then pscale = drawT * 0.14 / pauseTotal end
+		local activeT = drawT - pauseTotal * pscale
+		local times, acc, pacc = {}, 0, 0
+		for i = 1, n do
+			pacc = pacc + (pauseAt[i] or 0) * pscale
+			acc = acc + w[i]
+			times[i] = acc / total * activeT + pacc
+		end
+		return times
+	end
+
+	local function humanDraw(items, times, progress)
+		if not inst then findInstanceGC() end
+		local tgt = target()
+		if not tgt then return false, "no canvas captured (draw ONE stroke, then RE-HOOK)" end
+		local app = inst and method(inst, "Append")
+		if not app then return false, "game Append API not found (draw ONE stroke, then RE-HOOK)" end
+		local tpl = template()
+		if clearFirst then
+			setCommands(tgt, {})
+			refreshView(inst, tgt, {})
+		end
+		local n = #items
+		local i, now, fails, done, lastLog = 1, 0, 0, 0, 0
+		local lineOnly = not curvy
+		while i <= n do
+			if humanCancel or not gui.Parent then
+				return false, ("stopped at %d/%d"):format(done, n), lineOnly
+			end
+			now = now + task.wait()
+			local burst = 0
+			while i <= n and times[i] <= now and burst < 10 do
+				local s = items[i]
+				local ok = pcall(function()
+					app(inst, lineOnly and straight(tpl, s) or curved(tpl, s))
+				end)
+				if not ok and not lineOnly then
+					lineOnly = true     -- the game refused the wobbly strokes: use plain ones from now on
+					ok = pcall(function() app(inst, straight(tpl, s)) end)
+				end
+				if ok then
+					done, fails = done + 1, 0
+				else
+					fails = fails + 1
+					if fails >= 6 then return false, "Append keeps failing at stroke " .. i, lineOnly end
+				end
+				i, burst = i + 1, burst + 1
+			end
+			if now - lastLog >= 1 then
+				lastLog = now
+				progress(done, n, now)
+			end
+		end
+		return true, ("%d/%d strokes"):format(done, n), lineOnly
+	end
+
+	local function runHuman()
+		if humanBusy then
+			humanCancel = true
+			log("Stopping...")
+			return
+		end
+		if busy then return end
+		humanBusy, humanCancel, busy = true, false, true
+		paint()
+		local t0 = tick()
+		spawnSafe(function()
+			local ok, err = pcall(function()
+				local detail = getDetail()
+				local img = getImage(detail)
+				if not img then return end
+				if not needCanvas() then return end
+
+				log("HUMAN: planning strokes...")
+				task.wait(0.05)
+				local specs, _, info, reason = fit(img, detail, skipWhite, detail <= 0,
+					{ human = true, cap = CAPS[capIdx].n })
+				if not specs then
+					log("Fail: " .. tostring(reason) .. " (try Skip white: OFF)")
+					return
+				end
+				local items = orderHuman(specs)
+				local prep = tick() - t0
+				local drawT = math.max(12, TOTALS[timeIdx] - prep - 1.5)
+				local times = buildTimes(items, drawT)
+				log(("HUMAN: %d strokes | grid %dx%d | prep %.0fs | drawing for %.0fs ..."):format(
+					#items, info.cols, info.rows, prep, drawT))
+
+				local okD, why, lineOnly = humanDraw(items, times, function(d, n, now)
+					log(("HUMAN %d%%  (%d/%d strokes)  %ds / %ds%s"):format(
+						math.floor(d * 100 / math.max(1, n)), d, n, math.floor(now), math.floor(drawT),
+						"  [press STOP to cancel]"))
+				end)
+				log(("HUMAN %s | %s | shape=%s | total %.0fs"):format(okD and "done" or "ended",
+					tostring(why), lineOnly and "LINE" or "CURVY", tick() - t0))
+			end)
+			humanBusy, humanCancel, busy = false, false, false
+			paint()
+			if not ok then error(err, 0) end
+		end)
+	end
+
+	humanBtn.MouseButton1Click:Connect(runHuman)
+end
 
 print(("[DMP] v%s | canvas %dx%d | live=%s | instance=%s | remote=%s | codec=%s | ctrl=%s | packer=%s | limits=%d"):format(
 	VERSION, CANVAS.w, CANVAS.h, tostring(live ~= nil), tostring(inst ~= nil), tostring(draft ~= nil),
