@@ -17,9 +17,17 @@
       LEARNED from the game's own calls; every failure prints
       the real error text on screen and in the console.
    6. Strokes copy colour scale / widths from your real stroke.
+  v5.4 (from your v5.3 console):  Pack + send already worked,
+   only the LOCAL render failed ("no renderer"). Now:
+   * every render strategy is tried and its REAL error is shown
+     (hooked Render, Refresh(), Render(), Load(drawing), ...)
+   * template = your best real stroke (prefers a dragged line
+     with widths/length, not a single tap-dot)
+   * only the game's PUBLIC render functions are hooked
+   * PROBE button prints arity + constants of the key functions
 =========================================================]]
 
-local VERSION = "5.3"
+local VERSION = "5.4"
 local new = Instance.new
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
@@ -194,7 +202,8 @@ local function hookController(c)
 	if not c then return 0 end
 	local hits = 0
 	for k, v in pairs(c) do
-		if type(k) == "string" and type(v) == "function" and not hookedCtrl[k] then
+		if type(k) == "string" and type(v) == "function" and not hookedCtrl[k]
+			and k:sub(1, 1) ~= "_" then
 			local lk = k:lower()
 			if lk:find("render") or lk:find("draw") or lk:find("paint")
 				or lk:find("redraw") or lk:find("refresh") then
@@ -297,9 +306,30 @@ local function copyShallow(t)
 	return c
 end
 
+local tplScore = 0
+local function scoreCmd(c)
+	if type(c) ~= "table" or ours[c] then return -1 end
+	local s = 1
+	if type(c.widths) == "table" and #c.widths > 0 then s = s + 100 end
+	if type(c.length) == "number" then s = s + 50 end
+	if type(c.points) == "table" then s = s + math.min(#c.points, 40) end
+	return s
+end
+
+-- best real stroke on the canvas (a dragged line beats a tap-dot)
 local function template()
-	local c = live and type(live.commands) == "table" and live.commands[1]
-	if type(c) == "table" and not ours[c] then tplCache = copyShallow(c) end
+	local best, bs = nil, 0
+	if live and type(live.commands) == "table" then
+		for i, c in ipairs(live.commands) do
+			local s = scoreCmd(c)
+			if s >= bs and s > 0 then best, bs = c, s end
+			if i > 400 then break end
+		end
+	end
+	if best and bs >= tplScore then
+		tplCache = copyShallow(best)
+		tplScore = bs
+	end
 	return tplCache or FALLBACK
 end
 
@@ -445,10 +475,29 @@ local function setCommands(cmds)
 	end
 end
 
+local function shortErr(e)
+	e = tostring(e)
+	e = e:gsub("^[%w_%.%-%s']+:%d+: ", "")
+	return string.sub(e, 1, 60)
+end
+
 local function render(cmds)
 	if not live then return false, "no canvas captured" end
 	setCommands(cmds)
 
+	local okAny, rep = false, {}
+	local function attempt(name, fn)
+		local ok, err = pcall(fn)
+		if ok then
+			okAny = true
+			rep[#rep + 1] = name .. ":ok"
+		else
+			rep[#rep + 1] = name .. ":" .. shortErr(err)
+			print("[DMP] render " .. name .. " ERROR: " .. tostring(err))
+		end
+	end
+
+	-- 1) the exact call the game itself made (same arguments, our drawing)
 	if renderFn then
 		local slot, n = nil, liveArgN or 0
 		local a = {}
@@ -462,23 +511,25 @@ local function render(cmds)
 			n = n + 1
 			a[n] = live
 		end
-		if pcall(function() return renderFn(table.unpack(a, 1, n)) end) then
-			return true, renderFnName
-		end
-		if pcall(renderFn, live) then return true, renderFnName end
-		if liveSelf and pcall(renderFn, liveSelf, live) then return true, renderFnName end
+		attempt("hook:" .. tostring(renderFnName), function() return renderFn(table.unpack(a, 1, n)) end)
 	end
 
+	-- 2) the controller's own public functions
 	if ctrl then
-		for _, n in ipairs({ "Refresh", "Render", "Redraw", "Draw", "Paint" }) do
-			local f = ctrl[n]
+		for _, nm in ipairs({ "Refresh", "Render", "Redraw" }) do
+			local f = ctrl[nm]
 			if type(f) == "function" then
-				if pcall(f, ctrl, live) then return true, n end
-				if pcall(f, live) then return true, n end
+				attempt(nm .. "()", function() return f(ctrl) end)
+				attempt(nm .. "(d)", function() return f(ctrl, live) end)
 			end
 		end
+		if type(ctrl.Load) == "function" then
+			attempt("Load(d)", function() return ctrl.Load(ctrl, live) end)
+		end
 	end
-	return false, "no renderer"
+
+	if #rep == 0 then return false, "no renderer found" end
+	return okAny, table.concat(rep, " ; ")
 end
 
 local function fireBuf(buf)
@@ -981,7 +1032,7 @@ do
 end
 
 local main = new("Frame")
-main.Size = UDim2.fromOffset(304, 290)
+main.Size = UDim2.fromOffset(304, 300)
 main.Position = UDim2.new(0, 20, 0, 90)
 main.BackgroundColor3 = Color3.fromRGB(22, 22, 26)
 main.BorderSizePixel = 0
@@ -1111,11 +1162,12 @@ end
 local printBtn = mkBtn("PRINT DATA", 0, 0.34, 106, Color3.fromRGB(58, 84, 128))
 local dumpBtn  = mkBtn("DUMP",       0.34, 0.3, 106, Color3.fromRGB(90, 90, 60))
 local drawBtn  = mkBtn("DRAW",       0.64, 0.36, 106, Color3.fromRGB(40, 130, 76))
-local testBtn  = mkBtn("TEST DOT",   0, 0.5, 140, Color3.fromRGB(84, 70, 120))
-local refBtn   = mkBtn("RE-HOOK",    0.5, 0.5, 140, Color3.fromRGB(60, 70, 95))
+local testBtn  = mkBtn("TEST DOT",   0, 0.34, 140, Color3.fromRGB(84, 70, 120))
+local refBtn   = mkBtn("RE-HOOK",    0.34, 0.33, 140, Color3.fromRGB(60, 70, 95))
+local probeBtn = mkBtn("PROBE",      0.67, 0.33, 140, Color3.fromRGB(110, 70, 70))
 
 logLbl = new("TextLabel")
-logLbl.Size = UDim2.new(1, -20, 0, 104)
+logLbl.Size = UDim2.new(1, -20, 0, 114)
 logLbl.Position = UDim2.new(0, 10, 0, 176)
 logLbl.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
 logLbl.BorderSizePixel = 0
@@ -1166,7 +1218,7 @@ testBtn.MouseButton1Click:Connect(function()
 		if not needCanvas() then return end
 		local s = makeStroke(template(), CANVAS.w * 0.25, CANVAS.h / 2, CANVAS.w * 0.75, 255, 40, 40, 14)
 		local ok, why = render({ s })
-		log(("TEST render=%s via %s | opacity=%s"):format(tostring(ok), tostring(why), tostring(s.opacity)))
+		log(("TEST render=%s | %s"):format(tostring(ok), tostring(why)))
 	end)
 end)
 
@@ -1226,6 +1278,58 @@ dumpBtn.MouseButton1Click:Connect(function()
 	end)
 end)
 
+local function probeFn(label, f)
+	if type(f) ~= "function" then return end
+	local parts = { label }
+	if debug and debug.info then
+		local ok, n, va = pcall(debug.info, f, "a")
+		if ok and n ~= nil then parts[#parts + 1] = "params=" .. tostring(n) .. (va and "+vararg" or "") end
+	end
+	if getconstants then
+		local ok, cs = pcall(getconstants, f)
+		if ok and type(cs) == "table" then
+			local strs, seen, total = {}, {}, 0
+			for _, c in pairs(cs) do
+				if type(c) == "string" and #c <= 24 and not seen[c] then
+					seen[c] = true
+					total = total + #c + 1
+					if total < 420 then strs[#strs + 1] = c end
+				end
+			end
+			parts[#parts + 1] = "consts: " .. table.concat(strs, ",")
+		end
+	end
+	print("[DMP] " .. table.concat(parts, " | "))
+end
+
+probeBtn.MouseButton1Click:Connect(function()
+	spawnSafe(function()
+		log("PROBE -> console")
+		if ctrl then
+			for _, n in ipairs({ "Render", "Refresh", "Load", "LoadPicture", "Append", "Inject", "Line",
+				"Action", "Pack", "PackData", "Serialize", "Clear", "HistoryCount", "GetStats" }) do
+				probeFn("ctrl." .. n, ctrl[n])
+			end
+		end
+		if codec then
+			for _, n in ipairs({ "Pack", "Plain", "Validate", "Blank" }) do
+				probeFn("codec." .. n, codec[n])
+			end
+		end
+		if live and type(live.commands) == "table" then
+			local kinds = {}
+			for _, c in ipairs(live.commands) do
+				local k = tostring(c.kind)
+				kinds[k] = (kinds[k] or 0) + 1
+			end
+			local ks = {}
+			for k, n in pairs(kinds) do ks[#ks + 1] = k .. "=" .. n end
+			print("[DMP] command kinds: " .. table.concat(ks, " "))
+		end
+		print("[DMP] best template: " .. describe(template()))
+	end)
+end)
+
 printBtn.MouseButton1Click:Connect(function()
 	spawnSafe(function()
 		local img = getImage()
@@ -1264,8 +1368,8 @@ drawBtn.MouseButton1Click:Connect(function()
 			local fired = fireBuf(buf)
 			local packTxt = buf and tostring(info.bytes) .. "b"
 				or ("PACK FAILED: " .. tostring(reason))
-			log(("render=%s(%s) sent=%s cmds=%d %s"):format(
-				tostring(okR), tostring(why), tostring(fired), info.cmds, packTxt))
+			log(("render=%s sent=%s cmds=%d %s | %s"):format(
+				tostring(okR), tostring(fired), info.cmds, packTxt, tostring(why)))
 		end)
 		busy = false
 		if not ok then error(err, 0) end
