@@ -1,28 +1,28 @@
 --[[=========================================================
-  DMP v5.5  |  Draw My Prompt - Image To Canvas
-  Root cause found in your v5.4 console log:
-    Pack + send already worked (sent=true, 4748b) but every LOCAL
-    render call failed:
-       Refresh()  -> 'ipairs' got nil     (DrawingController:4069)
-       Render()   -> index nil with 'X'   (DrawingViewer:9374)
-       Load(d)    -> index nil with 'Transparent'
-    because the script called the game's functions on the CLASS table
-    (ctrl) instead of the real controller INSTANCE that owns the state.
-  v5.5:
-   * finds the REAL instance (captured from the game's own calls,
-     fallback: getgc scan for the table whose .Data is the drawing)
-   * draws through the game's own API: inst:Append(stroke) per stroke
-     (Append -> Inject -> _flush, seen in your PROBE output)
-   * fallbacks use the instance too: Refresh/Render/Redraw/Load/
-     LoadPicture, then the old exact-call replay
-   * keeps the image aspect ratio (no more stretching to 720x516)
-   * "Clear: ON/OFF" button (default OFF = draws on top, non-destructive)
-   * PROBE now inspects the ORIGINAL functions (not our hook wrappers)
-  PRINT DATA only builds + prints stats (cmds / grid / bytes).
-  It does NOT draw. Use DRAW to draw.
+  DMP v5.6  |  Draw My Prompt - Image To Canvas
+  What's new vs v5.5:
+   * PRINT DATA: now prints a FULL report (image, grid, strokes, bytes,
+     limits, packer, top colors, sample strokes) to the console (F9) and
+     copies it to the clipboard. It still does NOT draw - use DRAW.
+   * NEW "Quality" button: FAST / GOOD / HD / ULTRA
+       FAST  = 4 levels per channel (old look)
+       GOOD  = 8 levels + smart merge + 2x2 smoothing
+       HD    = 16 levels + smart merge + 2x2 smoothing
+       ULTRA = full color + 3x3 smoothing
+     (higher quality = more colors, smoother edges, no posterized dots).
+     Raise "Detail" (e.g. 90-140) together with HD/ULTRA for a sharp result.
+   * NEW "Area" button: FIT / FULL / STRETCH
+       FIT     = whole image inside the canvas, keeps ratio (not full board)
+       FULL    = fills the ENTIRE board, keeps ratio (crops the edges)
+       STRETCH = fills the ENTIRE board, no crop (image gets stretched)
+   * Detail max raised to 240.  If there are too many strokes for the game's
+     limit, the script first merges similar neighbours, then lowers the grid.
+   * PNG decoder yields while working (no freezing on big images).
+  Everything else (instance capture, Append API, fallbacks, PROBE...) is v5.5.
 =========================================================]]
 
-local VERSION = "5.5"
+local VERSION = "5.6"
+local MAXDETAIL = 240
 local new = Instance.new
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
@@ -732,6 +732,8 @@ local function inflate(data)
 		op = op + 1
 		if op > OUT_CAP then eof = true; return end
 		out[op] = byte
+		-- v5.6: yield now and then so big images do not freeze the game
+		if op % 40000 == 0 and task then task.wait() end
 	end
 
 	local function buildTree(lengths, count)
@@ -959,7 +961,7 @@ local function decodePNG(bytes)
 		rows[y] = row
 		gotRows = gotRows + 1
 		if not complete then break end
-		if y % 128 == 0 and task then task.wait() end
+		if y % 64 == 0 and task then task.wait() end
 	end
 
 	if gotRows < 1 then return nil, "empty rows" end
@@ -1001,28 +1003,37 @@ local pngLooksOk, decodePNG = DEC.pngLooksOk, DEC.decodePNG
 
 --=========================================================
 -- 6) LOADERS (no interlace flag!)
+--    fitName: "inside" (keep ratio) or "cover" (crop to canvas ratio)
 --=========================================================
-local function sourcesFor(url, w, h)
+local function sourcesFor(url, w, h, fitName)
 	local e = urlEncode(url)
 	return {
-		("https://wsrv.nl/?url=%s&output=png&w=%d&h=%d&fit=inside&we"):format(e, w, h),
-		("https://images.weserv.nl/?url=%s&output=png&w=%d&h=%d&fit=inside&we"):format(e, w, h),
+		("https://wsrv.nl/?url=%s&output=png&w=%d&h=%d&fit=%s&we"):format(e, w, h, fitName),
+		("https://images.weserv.nl/?url=%s&output=png&w=%d&h=%d&fit=%s&we"):format(e, w, h, fitName),
 		("https://wsrv.nl/?url=%s&output=png"):format(e),
 		("https://api.allorigins.win/raw?url=%s"):format(e),
 	}
 end
 
-local function fromURL(url, w0, report)
-	local tries = { { w = w0, h = math.floor(w0 * 0.72) }, { w = 96, h = 72 }, { w = 64, h = 48 } }
+local function fromURL(url, w0, report, fitName)
+	fitName = fitName or "inside"
+	local function boxFor(w)
+		if fitName == "cover" then
+			return { w = w, h = math.floor(w * CANVAS.h / CANVAS.w + 0.5) }
+		end
+		return { w = w, h = w }
+	end
+	local tries = { boxFor(w0), boxFor(96), boxFor(64) }
 	local lastErr, partialImg = "no source answered", nil
 	for t, size in ipairs(tries) do
-		local list = sourcesFor(url, size.w, size.h)
+		local list = sourcesFor(url, size.w, size.h, fitName)
 		for i, u in ipairs(list) do
 			report(("fetch %d.%d (%dx%d)"):format(t, i, size.w, size.h))
 			task.wait(0.05)
 			local body = httpBody(u)
 			if body then
 				if pngLooksOk(body) then
+					report("decoding... (big images take a few seconds)")
 					local okD, img, derr = pcall(decodePNG, body)
 					if okD and img then
 						if not img.partial then return img end
@@ -1044,20 +1055,57 @@ local function fromURL(url, w0, report)
 end
 
 --=========================================================
--- 7) STROKES FROM PIXELS (keeps the image aspect ratio)
+-- 7) STROKES FROM PIXELS
+--    Quality presets + Area modes + smart merging
 --=========================================================
-local function quant(v)
-	local q = math.floor(v / 64) * 64 + 32
-	if q > 255 then q = 255 end
-	if q < 0 then q = 0 end
-	return q
+-- levels = color levels per channel (0 = full color)
+-- tol    = merge neighbours whose color differs by <= tol (per channel)
+-- samples= NxN smoothing samples inside each cell
+-- skip   = "white" threshold used by Skip white
+-- over   = brush size relative to row height (>1 = slight overlap, no gaps)
+-- res    = source pixels per grid column requested from the image server
+local QUALITY = {
+	{ name = "FAST",  levels = 4,  tol = 0,  samples = 1, skip = 192, over = 1.05, res = 2, maxW = 240,
+	  note = "4 levels/channel (old look), fastest" },
+	{ name = "GOOD",  levels = 8,  tol = 14, samples = 2, skip = 220, over = 1.08, res = 2, maxW = 280,
+	  note = "8 levels + smart merge + smoothing" },
+	{ name = "HD",    levels = 16, tol = 10, samples = 2, skip = 232, over = 1.10, res = 2, maxW = 320,
+	  note = "16 levels + smart merge + smoothing (use Detail 90-140)" },
+	{ name = "ULTRA", levels = 0,  tol = 8,  samples = 3, skip = 240, over = 1.10, res = 2, maxW = 360,
+	  note = "full color + 3x3 smoothing (slow: use Detail 100-200)" },
+}
+local qIdx = 2
+
+local AREAS = {
+	{ name = "FIT",     note = "whole image inside the canvas, keeps ratio (NOT full board)" },
+	{ name = "FULL",    note = "fills the ENTIRE board, keeps ratio (edges get cropped)" },
+	{ name = "STRETCH", note = "fills the ENTIRE board, nothing cropped (image stretched)" },
+}
+local areaIdx = 1
+
+local function quantLevels(v, levels)
+	if levels and levels > 1 then
+		local step = 255 / (levels - 1)
+		v = math.floor(v / step + 0.5) * step
+	end
+	v = math.floor(v + 0.5)
+	if v < 0 then return 0 elseif v > 255 then return 255 end
+	return v
 end
 
--- the image is fitted inside the canvas and centered (no stretching)
+-- returns: dest rect on the canvas (ox, oy, rw, rh) + source rect in the image (sx0, sy0, sw, sh)
 local function region(img)
-	local s = math.min(CANVAS.w / img.w, CANVAS.h / img.h)
-	local rw, rh = img.w * s, img.h * s
-	return (CANVAS.w - rw) / 2, (CANVAS.h - rh) / 2, rw, rh
+	if areaIdx == 1 then
+		local s = math.min(CANVAS.w / img.w, CANVAS.h / img.h)
+		local rw, rh = img.w * s, img.h * s
+		return (CANVAS.w - rw) / 2, (CANVAS.h - rh) / 2, rw, rh, 0, 0, img.w, img.h
+	elseif areaIdx == 2 then
+		local ca, ia = CANVAS.w / CANVAS.h, img.w / img.h
+		local sw, sh = img.w, img.h
+		if ia > ca then sw = img.h * ca else sh = img.w / ca end
+		return 0, 0, CANVAS.w, CANVAS.h, (img.w - sw) / 2, (img.h - sh) / 2, sw, sh
+	end
+	return 0, 0, CANVAS.w, CANVAS.h, 0, 0, img.w, img.h
 end
 
 local function rowsFor(img, cols)
@@ -1065,27 +1113,60 @@ local function rowsFor(img, cols)
 	return math.max(2, math.floor(cols * rh / rw + 0.5))
 end
 
-local function buildCommands(img, cols, rows, skipWhite)
+-- grid of averaged colors (heavy part: computed once per grid size)
+-- cell = { r, g, b, qr, qg, qb } or false (transparent / skipped white)
+local function sampleGrid(img, cols, rows, skipWhite, Q)
+	local _, _, _, _, sx0, sy0, sw, sh = region(img)
+	local ns = Q.samples
+	local maxX, maxY = img.w - 1, img.h - 1
+	local grid = {}
+	for gy = 0, rows - 1 do
+		local line = {}
+		grid[gy] = line
+		for gx = 0, cols - 1 do
+			local sr, sg, sb, sa, cnt = 0, 0, 0, 0, 0
+			for jy = 1, ns do
+				local py = math.floor(sy0 + (gy + (jy - 0.5) / ns) * sh / rows)
+				if py > maxY then py = maxY elseif py < 0 then py = 0 end
+				for jx = 1, ns do
+					local px = math.floor(sx0 + (gx + (jx - 0.5) / ns) * sw / cols)
+					if px > maxX then px = maxX elseif px < 0 then px = 0 end
+					local r, g, b, a = img.get(px, py)
+					a = a or 255
+					local w = 255 - a
+					-- composite over white so semi-transparent pixels look right
+					sr = sr + (r * a + 255 * w) / 255
+					sg = sg + (g * a + 255 * w) / 255
+					sb = sb + (b * a + 255 * w) / 255
+					sa = sa + a
+					cnt = cnt + 1
+				end
+			end
+			local c = false
+			if sa / cnt >= 40 then
+				local r, g, b = sr / cnt, sg / cnt, sb / cnt
+				if not (skipWhite and r > Q.skip and g > Q.skip and b > Q.skip) then
+					c = { r, g, b,
+						quantLevels(r, Q.levels), quantLevels(g, Q.levels), quantLevels(b, Q.levels) }
+				end
+			end
+			line[gx] = c
+		end
+		if gy % 8 == 0 then task.wait() end
+	end
+	return grid
+end
+
+-- horizontal runs of similar color -> strokes (cheap: can be redone with a new tol)
+local function makeRuns(img, grid, cols, rows, Q, tol)
 	local tpl = template()
 	local ox, oy, rw, rh = region(img)
 	local cw, chh = rw / cols, rh / rows
-	local size = math.max(1, chh * 1.05)
+	local size = math.max(1, chh * Q.over)
+	local o = (tol <= 0) and 3 or 0     -- tol 0: compare quantized colors, else raw colors
 	local cmds = {}
 	for gy = 0, rows - 1 do
-		local sy = math.floor((gy + 0.5) * img.h / rows)
-		if sy > img.h - 1 then sy = img.h - 1 end
-		local line = {}
-		for gx = 0, cols - 1 do
-			local sx = math.floor((gx + 0.5) * img.w / cols)
-			if sx > img.w - 1 then sx = img.w - 1 end
-			local r, g, b, a = img.get(sx, sy)
-			local keep = (a == nil or a >= 40)
-			if keep then
-				r, g, b = quant(r), quant(g), quant(b)
-				if skipWhite and r > 205 and g > 205 and b > 205 then keep = false end
-			end
-			line[gx] = keep and { r, g, b } or false
-		end
+		local line = grid[gy]
 		local y = oy + (gy + 0.5) * chh
 		local gx = 0
 		while gx < cols do
@@ -1094,20 +1175,28 @@ local function buildCommands(img, cols, rows, skipWhite)
 				gx = gx + 1
 			else
 				local first = gx
+				local b1, b2, b3 = c[o + 1], c[o + 2], c[o + 3]
+				local s1, s2, s3, n = b1, b2, b3, 1
 				while gx + 1 < cols do
 					local nx = line[gx + 1]
-					if nx and nx[1] == c[1] and nx[2] == c[2] and nx[3] == c[3] then
+					if not nx then break end
+					local n1, n2, n3 = nx[o + 1], nx[o + 2], nx[o + 3]
+					if math.abs(n1 - b1) <= tol and math.abs(n2 - b2) <= tol and math.abs(n3 - b3) <= tol then
 						gx = gx + 1
+						s1, s2, s3, n = s1 + n1, s2 + n2, s3 + n3, n + 1
 					else
 						break
 					end
 				end
+				local r = quantLevels(s1 / n, Q.levels)
+				local g = quantLevels(s2 / n, Q.levels)
+				local b = quantLevels(s3 / n, Q.levels)
 				cmds[#cmds + 1] = makeStroke(tpl, ox + (first + 0.5) * cw, y,
-					ox + (gx + 0.5) * cw, c[1], c[2], c[3], size)
+					ox + (gx + 0.5) * cw, r, g, b, size)
 				gx = gx + 1
 			end
 		end
-		if gy % 16 == 0 then task.wait() end
+		if gy % 32 == 0 then task.wait() end
 	end
 	return cmds
 end
@@ -1121,30 +1210,41 @@ local function limits()
 	return mc, mb
 end
 
+-- returns drawing, buffer, info, reason
+--   success      : d, buf, info
+--   pack failed  : d, nil, info, packError
+--   failure      : nil, nil, info|nil, reason
 local function fit(img, detail, skipWhite)
+	local Q = QUALITY[qIdx]
 	local maxC, maxB = limits()
-	local cols = math.clamp(math.floor(detail), 8, 140)
+	local cols = math.clamp(math.floor(detail), 8, MAXDETAIL)
+	local tol = Q.tol
 	local last, reason
-	for _ = 1, 8 do
+	local grid, gridCols
+	for _ = 1, 12 do
 		local rows = rowsFor(img, cols)
-		local cmds = buildCommands(img, cols, rows, skipWhite)
-		if #cmds > 0 then
-			last = { cols = cols, rows = rows, cmds = #cmds }
-			if #cmds <= maxC then
-				local d = newDrawing(cmds)
-				local buf, perr = tryPack(d)
-				last.bytes = buf and buffer.len(buf) or 0
-				if buf then
-					if last.bytes <= maxB then return d, buf, last end
-					reason = "over bytes"
-				else
-					return d, nil, last, perr
-				end
-			else
-				reason = "over cmds"
-			end
+		if gridCols ~= cols then
+			grid = sampleGrid(img, cols, rows, skipWhite, Q)
+			gridCols = cols
 		end
-		cols = math.max(8, math.floor(cols * 0.72))
+		local cmds = makeRuns(img, grid, cols, rows, Q, tol)
+		if #cmds == 0 then return nil, nil, nil, "nothing to draw" end
+		last = { cols = cols, rows = rows, cmds = #cmds, tol = tol, quality = Q.name, area = AREAS[areaIdx].name }
+		if #cmds <= maxC then
+			local d = newDrawing(cmds)
+			local buf, perr = tryPack(d)
+			last.bytes = buf and buffer.len(buf) or 0
+			if buf then
+				if last.bytes <= maxB then return d, buf, last end
+				reason = "over bytes"
+			else
+				return d, nil, last, perr
+			end
+		else
+			reason = "over cmds"
+		end
+		-- too many strokes: merge similar neighbours harder first, then lower the grid
+		if tol < 48 then tol = tol + 12 else cols = math.max(8, math.floor(cols * 0.82)) end
 	end
 	return nil, nil, last, reason
 end
@@ -1167,7 +1267,7 @@ do
 end
 
 local main = new("Frame")
-main.Size = UDim2.fromOffset(304, 300)
+main.Size = UDim2.fromOffset(304, 332)
 main.Position = UDim2.new(0, 20, 0, 90)
 main.BackgroundColor3 = Color3.fromRGB(22, 22, 26)
 main.BorderSizePixel = 0
@@ -1312,19 +1412,44 @@ local function mkBtn(text, x, w, y, col)
 	return b
 end
 
-local printBtn = mkBtn("PRINT DATA", 0, 0.34, 106, Color3.fromRGB(58, 84, 128))
-local dumpBtn  = mkBtn("DUMP",       0.34, 0.3, 106, Color3.fromRGB(90, 90, 60))
-local drawBtn  = mkBtn("DRAW",       0.64, 0.36, 106, Color3.fromRGB(40, 130, 76))
-local testBtn  = mkBtn("TEST DOT",   0, 0.34, 140, Color3.fromRGB(84, 70, 120))
-local refBtn   = mkBtn("RE-HOOK",    0.34, 0.33, 140, Color3.fromRGB(60, 70, 95))
-local probeBtn = mkBtn("PROBE",      0.67, 0.33, 140, Color3.fromRGB(110, 70, 70))
+-- NEW row: Quality + Area
+local QCOL = {
+	Color3.fromRGB(70, 80, 100),
+	Color3.fromRGB(46, 125, 90),
+	Color3.fromRGB(100, 70, 150),
+	Color3.fromRGB(170, 125, 40),
+}
+local ACOL = {
+	Color3.fromRGB(60, 90, 120),
+	Color3.fromRGB(150, 80, 60),
+	Color3.fromRGB(150, 60, 110),
+}
+local qBtn = mkBtn("", 0, 0.5, 106, QCOL[qIdx])
+local aBtn = mkBtn("", 0.5, 0.5, 106, ACOL[areaIdx])
+local function paintQ()
+	qBtn.Text = "Quality: " .. QUALITY[qIdx].name
+	qBtn.BackgroundColor3 = QCOL[qIdx]
+end
+local function paintA()
+	aBtn.Text = "Area: " .. AREAS[areaIdx].name
+	aBtn.BackgroundColor3 = ACOL[areaIdx]
+end
+paintQ()
+paintA()
+
+local printBtn = mkBtn("PRINT DATA", 0, 0.34, 142, Color3.fromRGB(58, 84, 128))
+local dumpBtn  = mkBtn("DUMP",       0.34, 0.3, 142, Color3.fromRGB(90, 90, 60))
+local drawBtn  = mkBtn("DRAW",       0.64, 0.36, 142, Color3.fromRGB(40, 130, 76))
+local testBtn  = mkBtn("TEST DOT",   0, 0.34, 176, Color3.fromRGB(84, 70, 120))
+local refBtn   = mkBtn("RE-HOOK",    0.34, 0.33, 176, Color3.fromRGB(60, 70, 95))
+local probeBtn = mkBtn("PROBE",      0.67, 0.33, 176, Color3.fromRGB(110, 70, 70))
 
 logLbl = new("TextLabel")
-logLbl.Size = UDim2.new(1, -20, 0, 114)
-logLbl.Position = UDim2.new(0, 10, 0, 176)
+logLbl.Size = UDim2.new(1, -20, 0, 108)
+logLbl.Position = UDim2.new(0, 10, 0, 214)
 logLbl.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
 logLbl.BorderSizePixel = 0
-logLbl.Text = "Ready. 1) draw ONE stroke in the game  2) RE-HOOK  3) paste URL  4) DRAW"
+logLbl.Text = "Ready. 1) draw ONE stroke in the game  2) RE-HOOK  3) paste URL  4) pick Quality/Area  5) DRAW"
 logLbl.TextColor3 = Color3.fromRGB(160, 200, 255)
 logLbl.Font = Enum.Font.Code
 logLbl.TextSize = 10
@@ -1337,23 +1462,42 @@ local lp = new("UIPadding", logLbl)
 lp.PaddingLeft = UDim.new(0, 6)
 lp.PaddingTop = UDim.new(0, 5)
 
+qBtn.MouseButton1Click:Connect(function()
+	qIdx = qIdx % #QUALITY + 1
+	paintQ()
+	local Q = QUALITY[qIdx]
+	log("Quality " .. Q.name .. ": " .. Q.note)
+end)
+
+aBtn.MouseButton1Click:Connect(function()
+	areaIdx = areaIdx % #AREAS + 1
+	paintA()
+	log("Area " .. AREAS[areaIdx].name .. ": " .. AREAS[areaIdx].note)
+end)
+
 --=========================================================
 -- 9) ACTIONS
 --=========================================================
 local cache = { key = nil, img = nil }
+
+local function getDetail()
+	return math.clamp(math.floor(tonumber(detailBox.Text) or 44), 8, MAXDETAIL)
+end
 
 local function getImage()
 	local text = (urlBox.Text or ""):gsub("%s", "")
 	if #text < 2 then log("Paste a URL first.") return nil end
 	if not text:match("^https?://") then log("Not a valid URL (must start with http).") return nil end
 
-	local detail = math.clamp(tonumber(detailBox.Text) or 44, 8, 140)
-	local w0 = math.clamp(detail * 2, 64, 240)
-	local key = text .. "|" .. w0
+	local detail = getDetail()
+	local Q = QUALITY[qIdx]
+	local w0 = math.clamp(math.floor(detail * Q.res), 64, Q.maxW)
+	local fitName = (areaIdx == 2) and "cover" or "inside"
+	local key = text .. "|" .. w0 .. "|" .. fitName
 	if cache.img and cache.key == key then return cache.img end
 
 	log("Loading...")
-	local img, err = fromURL(text, w0, function(s) log(s) end)
+	local img, err = fromURL(text, w0, function(s) log(s) end, fitName)
 	if not img then log("Load failed: " .. tostring(err)) return nil end
 	cache.key, cache.img = key, img
 	log("Image OK " .. img.w .. "x" .. img.h .. (img.partial and " (PARTIAL - result may be cut)" or ""))
@@ -1496,15 +1640,74 @@ probeBtn.MouseButton1Click:Connect(function()
 	end)
 end)
 
+--=========================================================
+-- PRINT DATA (v5.6): full report -> console + clipboard. Does NOT draw.
+--=========================================================
 printBtn.MouseButton1Click:Connect(function()
 	spawnSafe(function()
 		local img = getImage()
 		if not img then return end
-		local detail = math.clamp(tonumber(detailBox.Text) or 44, 8, 140)
-		local _, buf, info, reason = fit(img, detail, skipWhite)
-		if not info then log("Fail: empty (try Skip white: OFF)") return end
-		log(("(stats only, press DRAW to draw) cmds=%d grid=%dx%d buf=%s%s"):format(info.cmds, info.cols,
-			info.rows, buf and tostring(info.bytes) or "none", reason and (" (" .. tostring(reason) .. ")") or ""))
+		local detail = getDetail()
+		log("Building data...")
+		local d, buf, info, reason = fit(img, detail, skipWhite)
+		if not info then
+			log("Fail: " .. tostring(reason) .. " (try Skip white: OFF)")
+			return
+		end
+
+		local mc, mb = limits()
+		local lines = {}
+		local function add(s) lines[#lines + 1] = s end
+
+		add(("=== DMP v%s DATA REPORT (not drawn) ==="):format(VERSION))
+		add(("image: %dx%d%s | canvas: %dx%d"):format(img.w, img.h, img.partial and " (PARTIAL)" or "",
+			CANVAS.w, CANVAS.h))
+		add(("quality: %s | area: %s | detail: %d | skip white: %s"):format(info.quality, info.area,
+			detail, tostring(skipWhite)))
+		add(("grid: %dx%d | merge tolerance used: %d"):format(info.cols, info.rows, info.tol))
+		add(("strokes: %d (game limit %s)"):format(info.cmds, tostring(mc)))
+		if buf then
+			add(("packed buffer: %d bytes (game limit %s)"):format(info.bytes, tostring(mb)))
+		else
+			add("packed buffer: NONE (" .. tostring(reason) .. ")")
+		end
+		add(("packer: %s | instance: %s | canvas captured: %s"):format(tostring(packer.name),
+			tostring(inst ~= nil), tostring(target() ~= nil)))
+
+		if d and d.commands then
+			local pal, order = {}, {}
+			for _, c in ipairs(d.commands) do
+				local col = c.color
+				local key
+				if type(col) == "table" then
+					key = tostring(col[1]) .. "," .. tostring(col[2]) .. "," .. tostring(col[3])
+				else
+					key = tostring(col)
+				end
+				if not pal[key] then pal[key] = 0; order[#order + 1] = key end
+				pal[key] = pal[key] + 1
+			end
+			table.sort(order, function(a, b) return pal[a] > pal[b] end)
+			add(("distinct colors: %d | top colors:"):format(#order))
+			for i = 1, math.min(10, #order) do
+				add(("  %s  x%d"):format(order[i], pal[order[i]]))
+			end
+			add("sample strokes:")
+			for i = 1, math.min(3, #d.commands) do
+				add("  #" .. i .. " " .. describe(d.commands[i]))
+			end
+		end
+		add("==============================")
+
+		for _, l in ipairs(lines) do print("[DMP] " .. l) end
+
+		local copied = false
+		local clip = setclipboard or toclipboard
+		if clip then copied = (pcall(clip, table.concat(lines, "\n"))) end
+
+		log(("DATA OK | %s/%s | cmds=%d grid=%dx%d tol=%d | %s | report in console (F9)%s"):format(
+			info.quality, info.area, info.cmds, info.cols, info.rows, info.tol,
+			buf and (tostring(info.bytes) .. "b") or "no buffer", copied and " + clipboard" or ""))
 	end)
 end)
 
@@ -1517,9 +1720,9 @@ drawBtn.MouseButton1Click:Connect(function()
 			local img = getImage()
 			if not img then return end
 			if not needCanvas() then return end
-			local detail = math.clamp(tonumber(detailBox.Text) or 44, 8, 140)
+			local detail = getDetail()
 
-			log("Building strokes...")
+			log("Building strokes... (" .. QUALITY[qIdx].name .. " / " .. AREAS[areaIdx].name .. ")")
 			task.wait(0.05)
 			local d, buf, info, reason = fit(img, detail, skipWhite)
 			if not d then log("Fail: " .. tostring(reason) .. " (try Skip white: OFF)") return end
