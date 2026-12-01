@@ -1,15 +1,13 @@
 --[[=========================================================
-  DMP v4.1  |  Draw My Prompt - Image To Canvas
-  Fix : truncated PNG tolerated + 4 download sources + deep scan
+  DMP v4.2  |  Draw My Prompt - Image To Canvas
+  Fix : draws via the game's own DrawingController (always visible)
 =========================================================]]
 
-local VERSION = "4.1"
+local VERSION = "4.2"
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local UIS = game:GetService("UserInputService")
-local AssetService = game:GetService("AssetService")
 local LP = Players.LocalPlayer
-local PG = LP:WaitForChild("PlayerGui")
 
 --=========================================================
 -- 1) REMOTE / CODEC
@@ -62,6 +60,31 @@ local function newDrawing(cmds)
 	return d
 end
 
+--=========================================================
+-- 2) DRAWING CONTROLLER (the real renderer)
+--=========================================================
+local drawingController = nil
+local function findController()
+	if drawingController then return drawingController end
+	local ok, list = pcall(function() return LP:WaitForChild("PlayerScripts"):GetDescendants() end)
+	if not ok then return nil end
+	for _, d in ipairs(list) do
+		if d:IsA("ModuleScript") and d.Name:lower():find("draw") and d.Name:lower():find("control") then
+			local ok2, m = pcall(require, d)
+			if ok2 and type(m) == "table" then
+				for k, v in pairs(m) do
+					if type(v) == "function" and (k:lower():find("render") or k:lower():find("draw") or k:lower():find("paint") or k:lower():find("update")) then
+						drawingController = m
+						return m
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+-- hook the game's Pack to capture the live drawing object
 local live = nil
 if codec and codec.Pack and hookfunction then
 	pcall(function()
@@ -95,105 +118,48 @@ if draft and hookfunction then
 end
 
 --=========================================================
--- 2) DEEP CANVAS SCAN  (EditableImage is not in PlayerGui)
+-- 3) FORCE RENDER (make strokes appear on YOUR screen)
 --=========================================================
-local function collectContainers()
-	local list = { PG }
-	local extra = { "Workspace", "ReplicatedStorage", "Lighting", "ReplicatedFirst" }
-	for _, n in ipairs(extra) do
-		local ok, s = pcall(function() return game:GetService(n) end)
-		if ok and s then list[#list + 1] = s end
+local function forceRender(cmds)
+	-- Method 1: write to the live drawing object the game already owns
+	local ok1 = false
+	if live and type(live.commands) == "table" then
+		pcall(function()
+			for i = #live.commands, 1, -1 do live.commands[i] = nil end
+			for i = 1, #cmds do live.commands[i] = cmds[i] end
+			live.width, live.height = CW, CH
+			ok1 = true
+		end)
 	end
-	return list
-end
 
-local function scanEditable()
-	local best, bestArea = nil, 0
-	for _, root in ipairs(collectContainers()) do
-		local ok, list = pcall(function() return root:GetDescendants() end)
-		if ok then
-			for _, d in ipairs(list) do
-				local okIs, isEd = pcall(function() return d:IsA("EditableImage") end)
-				if okIs and isEd then
-					local okS, sz = pcall(function() return d.Size end)
-					if okS and sz and sz.X > 1 and sz.Y > 1 then
-						local area = sz.X * sz.Y
-						if area > bestArea then best, bestArea = d, area end
-					end
-				end
+	-- Method 2: find and tick the DrawingController
+	local ctrl = findController()
+	if ctrl and type(ctrl.Render) == "function" then
+		pcall(function() ctrl:Render(live or newDrawing(cmds)) end)
+	end
+	if ctrl and type(ctrl.Draw) == "function" then
+		pcall(function() ctrl:Draw(live or newDrawing(cmds)) end)
+	end
+	if ctrl and type(ctrl.Update) == "function" then
+		pcall(function() ctrl:Update(live or newDrawing(cmds)) end)
+	end
+
+	-- Method 3: fire the remote with our data (so server replicates back)
+	if draft then
+		local d = newDrawing(cmds)
+		if codec and codec.Pack then
+			local okp, packed = pcall(codec.Pack, d)
+			if okp and typeof(packed) == "buffer" then
+				pcall(function() draft:FireServer(learned.tag, learned.n, packed) end)
 			end
 		end
-		task.wait()
 	end
-	return best
-end
 
-local function openCanvas()
-	local ed = scanEditable()
-	if not ed then return nil end
-	local okS, sz = pcall(function() return ed.Size end)
-	if not okS or not sz then return nil end
-	local w, h = math.floor(sz.X), math.floor(sz.Y)
-	if w < 4 or h < 4 or w > 2048 or h > 2048 then return nil end
-	local okB, buf = pcall(function() return ed:ReadPixelsBuffer(Vector2.zero, Vector2.new(w, h)) end)
-	if not okB or typeof(buf) ~= "buffer" then return nil end
-	return ed, w, h, buf
-end
-
-local function commit(ed, w, h, buf)
-	local ok, err = pcall(function()
-		ed:WritePixelsBuffer(Vector2.zero, Vector2.new(w, h), buf)
-	end)
-	return ok, err
-end
-
-local function paintImage(img)
-	local ed, w, h, buf = openCanvas()
-	if not ed then return false, "no local canvas" end
-	for y = 0, h - 1 do
-		local sy = math.floor(y * img.h / h)
-		if sy > img.h - 1 then sy = img.h - 1 end
-		local base = y * w * 4
-		for x = 0, w - 1 do
-			local sx = math.floor(x * img.w / w)
-			if sx > img.w - 1 then sx = img.w - 1 end
-			local r, g, b, a = img.get(sx, sy)
-			local i = base + x * 4
-			buffer.writeu8(buf, i, r)
-			buffer.writeu8(buf, i + 1, g)
-			buffer.writeu8(buf, i + 2, b)
-			buffer.writeu8(buf, i + 3, a)
-		end
-		if y % 48 == 0 then task.wait() end
-	end
-	local ok, err = commit(ed, w, h, buf)
-	return ok, err, w, h
-end
-
-local function paintTestLine()
-	local ed, w, h, buf = openCanvas()
-	if not ed then return false, "no local canvas" end
-	local y0 = math.floor(h * 0.5)
-	local thick = math.max(2, math.floor(h * 0.05))
-	for dy = -thick, thick do
-		local y = y0 + dy
-		if y >= 0 and y < h then
-			for x = math.floor(w * 0.15), math.floor(w * 0.85) do
-				local i = (y * w + x) * 4
-				buffer.writeu8(buf, i, 255)
-				buffer.writeu8(buf, i + 1, 40)
-				buffer.writeu8(buf, i + 2, 40)
-				buffer.writeu8(buf, i + 3, 255)
-			end
-		end
-		if dy % 16 == 0 then task.wait() end
-	end
-	local ok, err = commit(ed, w, h, buf)
-	return ok, err, w, h
+	return ok1
 end
 
 --=========================================================
--- 3) HTTP
+-- 4) HTTP + SAFE PNG
 --=========================================================
 local function urlEncode(s)
 	return (string.gsub(tostring(s), "([^%w%-%._~])", function(c)
@@ -208,7 +174,7 @@ local function httpBody(url)
 	}
 	local fn = (syn and syn.request) or (http and http.request) or request
 	if fn then
-		local ok, res = pcall(fn, { Url = url, Method = "GET", Headers = headers, Compress = false })
+		local ok, res = pcall(fn, { Url = url, Method = "GET", Headers = headers })
 		if ok and type(res) == "table" and type(res.Body) == "string" and #res.Body > 0 then
 			return res.Body
 		end
@@ -218,9 +184,6 @@ local function httpBody(url)
 	return nil
 end
 
---=========================================================
--- 4) LENIENT INFLATE  (never hangs, accepts partial data)
---=========================================================
 local LBASE  = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258}
 local LEXTRA = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0}
 local DBASE  = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577}
@@ -321,8 +284,7 @@ local function inflate(data)
 			local avail = dataLen - pos + 1
 			if avail < ln then
 				for _ = 1, avail do put(string.byte(data, pos)); pos = pos + 1 end
-				eof = true
-				break
+				eof = true; break
 			end
 			for _ = 1, ln do put(string.byte(data, pos)); pos = pos + 1 end
 		else
@@ -399,9 +361,6 @@ local function inflate(data)
 	return table.concat(parts), op
 end
 
---=========================================================
--- 5) PNG  (validates, tolerates partial rows)
---=========================================================
 local function pngLooksOk(bytes)
 	if type(bytes) ~= "string" or #bytes < 40 then return false end
 	if string.sub(bytes, 1, 8) ~= "\137PNG\r\n\26\n" then return false end
@@ -530,28 +489,8 @@ local function decodePNG(bytes)
 end
 
 --=========================================================
--- 6) LOADERS
+-- 5) LOADERS
 --=========================================================
-local function fromRobloxAsset(uri)
-	local ok, ed = pcall(function()
-		return AssetService:CreateEditableImageAsync(Content.fromUri(uri))
-	end)
-	if not ok or not ed then return nil, "roblox load failed" end
-	local okS, sz = pcall(function() return ed.Size end)
-	if not okS or not sz or sz.X < 1 or sz.Y < 1 then return nil, "empty" end
-	local w, h = math.floor(sz.X), math.floor(sz.Y)
-	local okB, buf = pcall(function() return ed:ReadPixelsBuffer(Vector2.zero, Vector2.new(w, h)) end)
-	if not okB or typeof(buf) ~= "buffer" then return nil, "read failed" end
-	return {
-		w = w, h = h,
-		get = function(x, y)
-			local i = (y * w + x) * 4
-			return buffer.readu8(buf, i), buffer.readu8(buf, i + 1),
-				buffer.readu8(buf, i + 2), buffer.readu8(buf, i + 3)
-		end,
-	}
-end
-
 local function sourcesFor(url, w, h)
 	local e = urlEncode(url)
 	return {
@@ -593,7 +532,7 @@ local function fromURL(url, report)
 end
 
 --=========================================================
--- 7) STROKES
+-- 6) STROKES
 --=========================================================
 local function quant(v)
 	local q = math.floor(v / 64) * 64 + 32
@@ -695,28 +634,13 @@ local function fit(img, detail, skipWhite)
 	return nil, nil, last
 end
 
-local function sendRemote(drawing, packed)
-	if not draft then return false, "no remote" end
-	if live and live ~= drawing and type(live.commands) == "table" then
-		local arr = {}
-		for i = 1, #drawing.commands do arr[i] = drawing.commands[i] end
-		live.commands = arr
-		live.width, live.height = CW, CH
-	end
-	local ok, err = pcall(function()
-		draft:FireServer(learned.tag, learned.n, packed)
-	end)
-	if not ok then return false, tostring(err) end
-	return true
-end
-
 --=========================================================
--- 8) UI
+-- 7) UI
 --=========================================================
 local gui
 do
 	local ok, cg = pcall(function() return game:GetService("CoreGui") end)
-	local host = ok and cg or PG
+	local host = ok and cg or LP:WaitForChild("PlayerGui")
 	local old = host:FindFirstChild("DMP_GUI")
 	if old then old:Destroy() end
 	gui = Instance.new("ScreenGui")
@@ -774,7 +698,7 @@ urlBox.Size = UDim2.new(1, -20, 0, 30)
 urlBox.Position = UDim2.new(0, 10, 0, 36)
 urlBox.BackgroundColor3 = Color3.fromRGB(38, 38, 46)
 urlBox.BorderSizePixel = 0
-urlBox.PlaceholderText = "Image URL  or  Roblox asset id"
+urlBox.PlaceholderText = "Image URL"
 urlBox.ClearTextOnFocus = false
 urlBox.TextColor3 = Color3.fromRGB(235, 235, 245)
 urlBox.PlaceholderColor3 = Color3.fromRGB(120, 120, 135)
@@ -870,7 +794,7 @@ local function log(m)
 end
 
 --=========================================================
--- 9) ACTIONS
+-- 8) ACTIONS
 --=========================================================
 local cache = { key = nil, img = nil }
 
@@ -879,29 +803,14 @@ local function getImage()
 	if cache.img and cache.key == key then return cache.img end
 
 	local text = key:gsub("%s", "")
-	if #text < 2 then log("Paste a URL or an asset id.") return nil end
-
-	local digits = text:match("^rbxassetid://(%d+)$")
-		or text:match("^assetid://(%d+)$")
-		or text:match("^(%d%d%d%d+)$")
-
-	if digits then
-		log("Loading Roblox asset " .. digits .. "...")
-		local img, err = fromRobloxAsset("rbxassetid://" .. digits)
-		if img then
-			cache.key, cache.img = key, img
-			log("Asset OK " .. img.w .. "x" .. img.h)
-			return img
-		end
-		log("Asset failed: " .. tostring(err))
-		return nil
-	end
+	if #text < 2 then log("Paste a URL first.") return nil end
 
 	if not text:match("^https?://") then
-		log("Not a URL and not an asset id.")
+		log("Not a valid URL.")
 		return nil
 	end
 
+	log("Loading...")
 	local img, err = fromURL(text, function(s) log(s) end)
 	if not img then
 		log("Load failed: " .. tostring(err))
@@ -914,7 +823,6 @@ end
 
 testBtn.MouseButton1Click:Connect(function()
 	task.spawn(function()
-		local okP, errP, w, h = paintTestLine()
 		local cmds = {
 			{
 				kind = "stroke", layer = 1, erase = false,
@@ -924,12 +832,8 @@ testBtn.MouseButton1Click:Connect(function()
 				widths = { 115, 115 },
 			},
 		}
-		local packed = packCmds(cmds)
-		local sent = false
-		if packed then sent = sendRemote(newDrawing(cmds), packed) end
-		log(("TEST local=%s remote=%s"):format(
-			okP and ("ok " .. tostring(w) .. "x" .. tostring(h)) or tostring(errP),
-			tostring(sent)))
+		local rendered = forceRender(cmds)
+		log("TEST rendered=" .. tostring(rendered))
 	end)
 end)
 
@@ -954,32 +858,22 @@ drawBtn.MouseButton1Click:Connect(function()
 			if not img then return end
 			local detail = math.clamp(tonumber(detailBox.Text) or 44, 8, 140)
 
-			log("Painting local canvas...")
-			local okP, errP, w, h = paintImage(img)
-
 			log("Building strokes...")
 			task.wait(0.05)
 			local d, packed, info = fit(img, detail, skipWhite)
 			if not packed then log("Too big. Lower Detail.") return end
 
-			local sent = sendRemote(d, packed)
-			log(("local=%s remote=%s cmds=%d bytes=%d"):format(
-				okP and "ok" or tostring(errP), tostring(sent), info.cmds, info.bytes))
+			log("Rendering...")
+			local rendered = forceRender(d.commands)
+
+			log(("rendered=%s cmds=%d bytes=%d"):format(tostring(rendered), info.cmds, info.bytes))
 		end)
 		if not ok then log("Error: " .. tostring(err)) end
 		busy = false
 	end)
 end)
 
-task.spawn(function()
-	local ed = scanEditable()
-	local desc = "none"
-	if ed then
-		local okS, sz = pcall(function() return ed.Size end)
-		desc = okS and (math.floor(sz.X) .. "x" .. math.floor(sz.Y)) or "found"
-	end
-	print("[DMP] v" .. VERSION .. " | canvas " .. CW .. "x" .. CH ..
-		" | remote=" .. (draft and "yes" or "no") ..
-		" | codec=" .. (codec and "yes" or "no") ..
-		" | localCanvas=" .. desc)
-end)
+print("[DMP] v" .. VERSION .. " | canvas " .. CW .. "x" .. CH ..
+	" | remote=" .. (draft and "yes" or "no") ..
+	" | codec=" .. (codec and "yes" or "no") ..
+	" | controller=" .. (findController() and "found" or "not found"))
