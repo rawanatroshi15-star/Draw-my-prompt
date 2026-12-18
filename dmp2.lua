@@ -1,31 +1,26 @@
 --[[=========================================================
-  DMP Draw Helper v6.2  |  Trace overlay (LOCAL ONLY)
+  DMP Draw Helper v6.1  |  Trace overlay (LOCAL ONLY)
   مساعد رسم: لا يرسم ولا يتدخل في اللعبة إطلاقاً.
 
-  v6.2: معاينة البكسل أوضح: وضع «حبر» للرسومات الرصاصية/الأبيض والأسود
-        (يشدّ التباين ويحذف تشويش اللون ويبقي الورقة شفافة)، وتنبيه عند
-        استخدام رابط مصغّرة من جوجل (دقته منخفضة أصلاً).
-  v6.1 (إصلاح عرض الصورة):
-   - عرض «صورة» كان يعتمد فقط على ملف مكتوب + getcustomasset. إذا فشل صامتاً
-     (ملف تالف / المنفّذ لا يحمّله) كانت اللوحة تبقى فارغة.
-   - الآن: يتحقق من الملف (قراءة عكسية) ومن تحميله فعلياً (IsLoaded).
-     وإن فشل يعرض الصورة تلقائياً بالألوان الحقيقية (فسيفساء بكسل) من
-     بيانات الصورة المفكوكة — تعمل على أي منفّذ بدون writefile.
-   - زر جديد «المصدر»: تلقائي / ملف / بكسل (للتبديل اليدوي).
-   - استبدال رموز لا يدعمها الخط (كانت تظهر مربعاً ▯).
-
-  * يعرض الصورة فوق اللوحة بشفافية خفيفة (أنت فقط تراها).
-  * يحلل الصورة ويعطيك خطوات رسم مرتبة: اللون + hex + سمك القلم
-    + المكان على اللوحة + نسبة التغطية + نصيحة.
-  * عرض الخطوة الحالية فقط (قناع اللون) أو الحدود (Edges) أو الصورة.
-  * قفل/فتح (مثل تطبيقات التتبع): مقفل = اللمس يمر للّعبة وترسم بيدك.
-  * شبكة مساعدة، ضبط تلقائي على اللوحة، تحريك، تكبير، أسهم دقيقة.
+  v6.1 (مقارنة بـ v6.0):
+   1) الألوان الأصلية: بعد التحميل يفتح على عرض "صورة" بألوانها
+      الأصلية بدون أي تعديل. (قبل ذلك كان يفتح على "خطوة" ويُظهر
+      لوناً واحداً فقط من الباليت، فتبدو الصورة أبيض وأسود)
+   2) الدقة (Detail): حتى 480 بدل 160. الصورة تُحمَّل أكبر تلقائياً
+      عند رفع الرقم (200 → حتى 480 بكسل).
+   3) إذا المنفّذ لا يدعم عرض الصورة الأصلية (getcustomasset):
+      يرسم ألوان الصورة الحقيقية بمربعات (بدون باليت وبدون
+      "تجاهل الأبيض") مع دمج المربعات رأسياً حتى لا تتجاوز الحد.
+   4) إصلاح "التشويش": الطبقات كانت تُقطع عند 3500 مستطيل فتظهر
+      ناقصة. الآن دمج أفقي + رأسي وحد 6000 مع تنبيه عند القص.
+   5) تحليل أسرع للدقة العالية (عينة للباليت + تمرير للواجهة).
+   6) تغيير الألوان/الدقة لا يغيّر العرض الذي تستخدمه بعد الآن.
 
   لا يستخدم أي Remote ولا Module من اللعبة. الشيء الوحيد الذي
   يقرأه من اللعبة هو أحجام عناصر الواجهة (زر الضبط التلقائي فقط).
 =========================================================]]
 
-local VERSION = "6.2"
+local VERSION = "6.1"
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local LP = Players.LocalPlayer
@@ -69,18 +64,13 @@ local GUIDES = {
 	Color3.fromRGB(40, 90, 255), Color3.fromRGB(0, 0, 0), Color3.fromRGB(0, 200, 90),
 }
 local guideIdx = 1
+local MAX_DETAIL = 480              -- أقصى دقة (أعمدة)
 local detail = 100
 local busy, pending = false, false
-local hasAsset = false              -- هل يوجد ملف صورة للعرض؟
-local assetOK = false               -- هل تحقّقنا أنه يُحمَّل فعلاً؟
-local srcMode = 1                   -- 1 تلقائي | 2 ملف | 3 بكسل
-local SRC_AR = { "تلقائي", "ملف", "بكسل" }
-local SRC_EN = { "AUTO", "FILE", "PIXELS" }
-local previewNote = ""
-local thumbWarn = ""
+local hasAsset = false
 local A = {}                        -- نتيجة التحليل
 local curStep = 1
-local MAX_FRAMES = 3500
+local MAX_FRAMES = 6000
 
 -- دوال سيتم تعريفها لاحقاً
 local log, refreshLayers, refreshStep, runAnalysis, autoFit, applyOverlay, applyView
@@ -166,7 +156,7 @@ local function httpBody(url)
 end
 
 --=========================================================
--- 3) PNG decoder
+-- 3) PNG decoder (نفس الذي في سكربتك)
 --=========================================================
 local DEC = (function()
 local LBASE  = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258}
@@ -496,15 +486,23 @@ local function fetchPNG(url, w, h)
 	return nil
 end
 
--- صورة صغيرة للتحليل (تفك في Lua)
-local function loadAnalysis(url)
+-- صورة للتحليل (تفك في Lua). want = أكبر حجم يُطلب (يزيد مع الدقة)
+local function loadAnalysis(url, want)
+	local sizes, seen = {}, {}
+	for _, s in ipairs({ want, 200, 128, 72 }) do
+		if s <= want and not seen[s] then
+			seen[s] = true
+			sizes[#sizes + 1] = s
+		end
+	end
 	local lastErr = "no source answered"
 	local partialImg, partialBody
-	for _, s in ipairs({ 200, 128, 72 }) do
+	for _, s in ipairs(sizes) do
 		log(tr("جارٍ التحميل... (", "Loading... (") .. s .. "px)")
 		local body = fetchPNG(url, s, s)
 		if body then
-			log(tr("جارٍ فك الصورة... قد يأخذ بضع ثوانٍ", "Decoding... may take a few seconds"))
+			log(tr("جارٍ فك الصورة (" .. s .. "px)... الدقة العالية تأخذ وقتاً أطول",
+				"Decoding (" .. s .. "px)... high detail takes longer"))
 			local okD, img, derr = pcall(decodePNG, body)
 			if okD and img then
 				if not img.partial then return img, body end
@@ -524,36 +522,15 @@ end
 -- نسخة أكبر للعرض فقط (لا تُفك) تُكتب كملف ثم getcustomasset
 local gca = getcustomasset or getsynasset
 local fileCounter = 0
-
--- يعيد: assetString أو nil + سبب الفشل
 local function writeAsset(body)
-	if not writefile then return nil, "writefile" end
-	if not gca then return nil, "getcustomasset" end
+	if not (writefile and gca) then return nil end
 	fileCounter = fileCounter + 1
 	local name = ("dmp_helper_%d_%d.png"):format(os.time(), fileCounter)
-	if not pcall(writefile, name, body) then return nil, "writefile failed" end
+	if not pcall(writefile, name, body) then return nil end
 	written[#written + 1] = name
-	-- تحقق: بعض المنفّذات تُتلف البايتات الثنائية عند الكتابة
-	if readfile then
-		local okR, back = pcall(readfile, name)
-		if okR and type(back) == "string" and back ~= body then
-			return nil, ("file corrupted (%d vs %d bytes)"):format(#back, #body)
-		end
-	end
 	local ok, asset = pcall(gca, name)
 	if ok and type(asset) == "string" and asset ~= "" then return asset end
-	return nil, "getcustomasset failed"
-end
-
--- ينتظر حتى تُحمَّل الصورة فعلاً داخل ImageLabel
-local function imageLoaded(label, timeout)
-	local t0 = os.clock()
-	while os.clock() - t0 < timeout do
-		local ok, loaded = pcall(function() return label.IsLoaded or label.ContentImageSize.X > 0 end)
-		if ok and loaded then return true end
-		task.wait(0.1)
-	end
-	return false
+	return nil
 end
 
 --=========================================================
@@ -624,7 +601,6 @@ local function mkHost(z)
 	h.Parent = overlay
 	return h
 end
-local pixelHost = mkHost(2)         -- صورة بالألوان الحقيقية (بديل الملف)
 local maskHost = mkHost(2)
 local edgeHost = mkHost(3)
 
@@ -642,7 +618,7 @@ handle.AnchorPoint = Vector2.new(1, 1)
 handle.Position = UDim2.new(1, 0, 1, 0)
 handle.BackgroundColor3 = Color3.fromRGB(255, 200, 60)
 handle.BorderSizePixel = 0
-handle.Text = "◢"
+handle.Text = "⤡"
 handle.TextColor3 = Color3.new(0, 0, 0)
 handle.Font = Enum.Font.GothamBold
 handle.TextSize = 18
@@ -700,6 +676,7 @@ end)
 
 --=========================================================
 -- 7) طبقات العرض (مستطيلات متجاورة = صورة/قناع/حدود)
+--    دمج أفقي (runs) + دمج رأسي (نفس المدى والمفتاح في صفوف متتالية)
 --=========================================================
 local layerTok = {}
 local function clearLayer(layer)
@@ -707,205 +684,174 @@ local function clearLayer(layer)
 	for _, c in ipairs(layer:GetChildren()) do c:Destroy() end
 end
 
-local function addRun(layer, x, y, w, color, cols, rows)
-	local f = new("Frame")
-	f.BorderSizePixel = 0
-	f.BackgroundColor3 = color
-	f.Position = UDim2.new(x / cols, 0, y / rows, 0)
-	f.Size = UDim2.new(w / cols, 1, 1 / rows, 1)
-	f.Parent = layer
+-- runsOf(gy) -> قائمة { x1, x2, key } ؛ colorOf(key) -> Color3
+-- dry=true: يعدّ المستطيلات فقط بدون إنشاء أي شيء
+local function buildRects(layer, cols, rows, runsOf, colorOf, dry)
+	local tok
+	if not dry then
+		clearLayer(layer)
+		tok = layerTok[layer]
+	end
+	local count, trunc = 0, false
+	local open = {}
+
+	local function flush(o)
+		count = count + 1
+		if dry then return end
+		local f = new("Frame")
+		f.BorderSizePixel = 0
+		f.BackgroundColor3 = o.c
+		f.Position = UDim2.new(o.x1 / cols, 0, o.y0 / rows, 0)
+		f.Size = UDim2.new((o.x2 - o.x1 + 1) / cols, 1, o.h / rows, 1)
+		f.Parent = layer
+	end
+
+	for gy = 0, rows do
+		local nextOpen = {}
+		if gy < rows then
+			local runs = runsOf(gy)
+			for i = 1, #runs do
+				local r = runs[i]
+				local k = r[3] .. ":" .. r[1] .. ":" .. r[2]
+				local o = open[k]
+				if o then
+					o.h = o.h + 1
+					open[k] = nil
+					nextOpen[k] = o
+				else
+					nextOpen[k] = { x1 = r[1], x2 = r[2], y0 = gy, h = 1, c = (not dry) and colorOf(r[3]) or nil }
+				end
+			end
+		end
+		for _, o in pairs(open) do flush(o) end
+		open = nextOpen
+		if count > MAX_FRAMES then
+			trunc = true
+			break
+		end
+		if not dry and gy % 12 == 0 then
+			task.wait()
+			if layerTok[layer] ~= tok then return count, trunc end
+		end
+	end
+	return count, trunc
 end
 
 -- which = رقم لون في الباليت أو nil لكل الألوان
 local function buildLabelLayer(layer, which)
-	clearLayer(layer)
-	local tok = layerTok[layer]
-	if not A.label then return end
+	if not A.label then
+		clearLayer(layer)
+		return
+	end
 	local cols, rows = A.cols, A.rows
-	local count = 0
-	for gy = 0, rows - 1 do
-		local line = A.label[gy]
-		local gx = 0
+	local function runsOf(gy)
+		local out, line, gx = {}, A.label[gy], 0
 		while gx < cols do
 			local l = line[gx]
 			if l ~= 0 and (which == nil or l == which) then
 				local first = gx
 				while gx + 1 < cols and line[gx + 1] == l do gx = gx + 1 end
-				local p = A.pal[l]
-				addRun(layer, first, gy, gx - first + 1, Color3.fromRGB(p[1], p[2], p[3]), cols, rows)
-				count = count + 1
-				if count >= MAX_FRAMES then return end
+				out[#out + 1] = { first, gx, l }
 			end
 			gx = gx + 1
 		end
-		if gy % 12 == 0 then
-			task.wait()
-			if layerTok[layer] ~= tok then return end
-		end
+		return out
+	end
+	local function colorOf(l)
+		local p = A.pal[l]
+		return Color3.fromRGB(p[1], p[2], p[3])
+	end
+	local _, trunc = buildRects(layer, cols, rows, runsOf, colorOf, false)
+	if trunc then
+		log(tr("تنبيه: الأشكال كثيرة جداً فقُصّ جزء منها. قلّل الدقة أو عدد الألوان.",
+			"Warning: too many shapes, part was cut. Lower the detail or the number of colors."))
 	end
 end
 
 local function buildEdgeLayer(layer)
-	clearLayer(layer)
-	local tok = layerTok[layer]
-	if not A.edge then return end
+	if not A.edge then
+		clearLayer(layer)
+		return
+	end
 	local cols, rows = A.cols, A.rows
 	local col = GUIDES[guideIdx]
-	local count = 0
-	for gy = 0, rows - 1 do
-		local line = A.edge[gy]
-		local gx = 0
+	local function runsOf(gy)
+		local out, line, gx = {}, A.edge[gy], 0
 		while gx < cols do
 			if line[gx] then
 				local first = gx
 				while gx + 1 < cols and line[gx + 1] do gx = gx + 1 end
-				addRun(layer, first, gy, gx - first + 1, col, cols, rows)
-				count = count + 1
-				if count >= MAX_FRAMES then return end
+				out[#out + 1] = { first, gx, "e" }
 			end
 			gx = gx + 1
 		end
-		if gy % 12 == 0 then
-			task.wait()
-			if layerTok[layer] ~= tok then return end
-		end
+		return out
+	end
+	local _, trunc = buildRects(layer, cols, rows, runsOf, function() return col end, false)
+	if trunc then
+		log(tr("تنبيه: الحدود كثيرة جداً فقُصّ جزء منها. قلّل الدقة.",
+			"Warning: too many edges, part was cut. Lower the detail."))
 	end
 end
 
--- صورة بالألوان الحقيقية من بيانات الصورة المفكوكة (لا تحتاج writefile/getcustomasset)
-local PIXEL_MAX = 4000
-
-local function quant(v, step)
-	local q = math.floor(v / step + 0.5) * step
-	if q > 255 then q = 255 end
-	if q < 0 then q = 0 end
-	return q
-end
-
--- إحصائيات سريعة: هل الصورة رمادية (رسم رصاص)؟ وما سطوع «الورقة»؟ وأغمق حبر؟
-local function pixelStats()
-	local cells, cols, rows = A.cells, A.cols, A.rows
-	local hist = {}
-	for i = 1, 32 do hist[i] = 0 end
-	local satSum, n = 0, 0
+-- الألوان الأصلية بمربعات (عندما لا يدعم المنفّذ عرض الصورة نفسها)
+local function quantGrid(step, cols, rows)
+	local g = {}
+	local half = step / 2
+	local floor, min = math.floor, math.min
 	for gy = 0, rows - 1 do
-		local line = cells[gy]
+		local line, row = A.cells[gy], {}
+		g[gy] = row
 		for gx = 0, cols - 1 do
 			local c = line[gx]
-			local r, g, b = c[1], c[2], c[3]
-			local mx, mn = math.max(r, g, b), math.min(r, g, b)
-			local L = 0.299 * r + 0.587 * g + 0.114 * b
-			local bin = math.clamp(math.floor(L / 8) + 1, 1, 32)
-			hist[bin] = hist[bin] + 1
-			if mx > 30 then satSum = satSum + (mx - mn) / mx end
-			n = n + 1
+			local r = min(255, floor(floor(c[1] / step) * step + half))
+			local gg = min(255, floor(floor(c[2] / step) * step + half))
+			local b = min(255, floor(floor(c[3] / step) * step + half))
+			row[gx] = r * 65536 + gg * 256 + b
 		end
+		if gy % 20 == 0 then task.wait() end
 	end
-	-- الورقة = أكثر درجة سطوع تكراراً في النصف الأفتح
-	local paperBin, best = 32, -1
-	for i = 17, 32 do
-		if hist[i] > best then best, paperBin = hist[i], i end
-	end
-	local paperL = paperBin * 8 - 4
-	-- أغمق 1% = أقصى كثافة حبر
-	local acc, loBin, target = 0, 1, n * 0.01
-	for i = 1, 32 do
-		acc = acc + hist[i]
-		if acc >= target then loBin = i break end
-	end
-	local loL = loBin * 8 - 4
-	return {
-		avgSat = satSum / math.max(1, n),
-		paperL = paperL,
-		range = math.max(35, paperL - loL),
-	}
+	return g
 end
 
--- يرجع دالة تحوّل خلية إلى «مفتاح لون» (r*65536+g*256+b) أو nil إن كانت ورقة بيضاء
-local function makeKeyOf(mode, param, st)
-	if mode == "ink" then
-		local levels = param
-		return function(c)
-			local L = 0.299 * c[1] + 0.587 * c[2] + 0.114 * c[3]
-			local ink = (st.paperL - L) / st.range
-			if ink < 0.10 then return nil end
-			if ink > 1 then ink = 1 end
-			local lv = math.max(1, math.floor(ink * levels + 0.5))
-			local v = math.floor(255 - lv * (225 / levels))
-			return v * 65536 + v * 256 + v
-		end
-	end
-	local step = param
-	return function(c)
-		local r, g, b = c[1], c[2], c[3]
-		local mx, mn = math.max(r, g, b), math.min(r, g, b)
-		if mn > 240 then return nil end
-		if mx > 0 and (mx - mn) / mx < 0.12 then
-			-- شبه رمادي: نُزيل تشويش اللون (بقع بنفسجية/زرقاء من ضغط JPEG)
-			local L = 0.299 * r + 0.587 * g + 0.114 * b
-			r, g, b = L, L, L
-		end
-		return quant(r, step) * 65536 + quant(g, step) * 256 + quant(b, step)
-	end
-end
-
--- يمر على الأسطر ويدمج الخلايا المتجاورة بنفس المفتاح؛ cb يعيد true للإيقاف
-local function forEachPixelRun(keyOf, cb)
-	local cols, rows, cells = A.cols, A.rows, A.cells
-	local n = 0
-	for gy = 0, rows - 1 do
-		local line = cells[gy]
-		local gx = 0
+local function gridRuns(grid, cols)
+	return function(gy)
+		local out, line, gx = {}, grid[gy], 0
 		while gx < cols do
-			local k = keyOf(line[gx])
-			if not k then
-				gx = gx + 1
-			else
-				local first = gx
-				while gx + 1 < cols and keyOf(line[gx + 1]) == k do gx = gx + 1 end
-				n = n + 1
-				if cb and cb(first, gy, gx - first + 1, k) then return n end
-				gx = gx + 1
-			end
+			local k = line[gx]
+			local first = gx
+			while gx + 1 < cols and line[gx + 1] == k do gx = gx + 1 end
+			out[#out + 1] = { first, gx, k }
+			gx = gx + 1
 		end
+		return out
 	end
-	return n
 end
 
-local function buildPixelLayer(layer)
-	clearLayer(layer)
-	local tok = layerTok[layer]
-	if not A.cells then return end
-	local cols, rows = A.cols, A.rows
-	local st = pixelStats()
-
-	-- نختار أدق إعداد لا يتجاوز الحد الأقصى للعناصر
-	local keyOf
-	if st.avgSat < 0.12 then
-		for _, lv in ipairs({ 6, 4, 3, 2 }) do
-			keyOf = makeKeyOf("ink", lv, st)
-			if forEachPixelRun(keyOf, nil) <= PIXEL_MAX then break end
-		end
-	else
-		for _, step in ipairs({ 8, 16, 28, 44, 64, 96 }) do
-			keyOf = makeKeyOf("color", step, st)
-			if forEachPixelRun(keyOf, nil) <= PIXEL_MAX then break end
-		end
+local function buildTrueLayer(layer)
+	if not A.cells then
+		clearLayer(layer)
+		return
 	end
-
-	local created = 0
-	forEachPixelRun(keyOf, function(x, y, w, k)
-		local r = math.floor(k / 65536)
-		local g = math.floor(k / 256) % 256
-		local b = k % 256
-		addRun(layer, x, y, w, Color3.fromRGB(r, g, b), cols, rows)
-		created = created + 1
-		if created % 400 == 0 then
-			task.wait()
-			if layerTok[layer] ~= tok then return true end
-		end
-		return created >= PIXEL_MAX
-	end)
+	local cols, rows = A.cols, A.rows
+	local grid, usedStep
+	for _, step in ipairs({ 8, 16, 24, 40, 64, 96 }) do
+		grid = quantGrid(step, cols, rows)
+		usedStep = step
+		local n = buildRects(nil, cols, rows, gridRuns(grid, cols), nil, true)
+		if n <= MAX_FRAMES then break end
+		task.wait()
+	end
+	local floor = math.floor
+	local function colorOf(k)
+		return Color3.fromRGB(floor(k / 65536), floor(k / 256) % 256, k % 256)
+	end
+	local n, trunc = buildRects(layer, cols, rows, gridRuns(grid, cols), colorOf, false)
+	A.trueInfo = ("blocks=%d step=%d"):format(n, usedStep)
+	if trunc then
+		log(tr("تنبيه: الصورة كبيرة جداً لعرضها بمربعات فقُصّ جزء منها. قلّل الدقة.",
+			"Warning: image too big to show as blocks, part was cut. Lower the detail."))
+	end
 end
 
 buildGrid = function()
@@ -941,18 +887,10 @@ local function placeHosts()
 	local r = A.region
 	local fx, fy, fw, fh = 0, 0, 1, 1
 	if r then fx, fy, fw, fh = r[1], r[2], r[3], r[4] end
-	for _, h in ipairs({ pixelHost, maskHost, edgeHost }) do
+	for _, h in ipairs({ maskHost, edgeHost }) do
 		h.Position = UDim2.fromScale(fx, fy)
 		h.Size = UDim2.fromScale(fw, fh)
 	end
-end
-
--- هل نعرض الصورة من الملف (ImageLabel) أم من البكسلات؟
-local function useFile()
-	if not hasAsset then return false end
-	if srcMode == 2 then return true end
-	if srcMode == 3 then return false end
-	return assetOK
 end
 
 applyOverlay = function()
@@ -964,12 +902,9 @@ end
 
 applyView = function()
 	local op = opacity
-	local file = useFile()
-	imgLabel.Visible = file and (view == 1 or view == 2)
+	imgLabel.Visible = hasAsset and (view == 1 or view == 2)
 	imgLabel.ImageTransparency = 1 - ((view == 1) and op or op * 0.35)
-	pixelHost.Visible = (view == 1) and not file
-	pixelHost.GroupTransparency = 1 - op
-	maskHost.Visible = (view == 2)
+	maskHost.Visible = (view == 2) or (view == 1 and not hasAsset)
 	maskHost.GroupTransparency = 1 - op
 	edgeHost.Visible = (view == 3)
 	edgeHost.GroupTransparency = 1 - op
@@ -982,10 +917,11 @@ refreshLayers = function()
 	if view == 2 then
 		local st = A.steps and A.steps[curStep]
 		if st then buildLabelLayer(maskHost, st.idx) else clearLayer(maskHost) end
+	elseif view == 1 and not hasAsset then
+		buildTrueLayer(maskHost)
 	else
 		clearLayer(maskHost)
 	end
-	if view == 1 and not useFile() then buildPixelLayer(pixelHost) else clearLayer(pixelHost) end
 	if view == 3 then buildEdgeLayer(edgeHost) else clearLayer(edgeHost) end
 	buildGrid()
 	applyView()
@@ -1144,7 +1080,7 @@ local function analyze()
 	local img = A.img
 	if not img then return false, "no image" end
 	local fx, fy, fw, fh, _, _, sw, sh = region(img)
-	local cols = math.clamp(math.floor(detail), 20, 160)
+	local cols = math.clamp(math.floor(detail), 20, MAX_DETAIL)
 	cols = math.min(cols, math.max(20, math.floor(sw)))
 	local rows = math.max(2, math.floor(cols * sh / sw + 0.5))
 	local cells = sampleCells(img, cols, rows)
@@ -1163,7 +1099,18 @@ local function analyze()
 	end
 	if #px < 6 then return false, "nothing" end
 
-	local pal = medianCut(px, COLORS[colorsIdx])
+	-- الباليت تُحسب من عينة (أسرع بكثير في الدقة العالية)
+	local samplePx = px
+	if #px > 6000 then
+		samplePx = {}
+		local stp = #px / 6000
+		local i = 1
+		while i <= #px do
+			samplePx[#samplePx + 1] = px[math.floor(i)]
+			i = i + stp
+		end
+	end
+	local pal = medianCut(samplePx, COLORS[colorsIdx])
 	local label = {}
 	for gy = 0, rows - 1 do label[gy] = {} end
 
@@ -1174,6 +1121,7 @@ local function analyze()
 				local c = line[gx]
 				if c.blank then lab[gx] = 0 else lab[gx] = nearest(pal, c[1], c[2], c[3]) end
 			end
+			if gy % 20 == 0 then task.wait() end
 		end
 	end
 	local function recount()
@@ -1238,6 +1186,7 @@ local function analyze()
 				end
 			end
 		end
+		if gy % 20 == 0 then task.wait() end
 	end
 
 	-- إحصائيات لكل لون
@@ -1329,6 +1278,7 @@ local function analyze()
 			local dy = (gy + 1 < rows) and math.abs(l0 - lum(gy + 1, gx)) or 0
 			e[gx] = (dx + dy) > 40
 		end
+		if gy % 20 == 0 then task.wait() end
 	end
 
 	A.cols, A.rows, A.cells, A.label, A.pal = cols, rows, cells, label, pal
@@ -1509,14 +1459,23 @@ runAnalysis = function()
 				return
 			end
 			curStep = 1
-			view = 2
+			-- أول مرة لصورة جديدة: نعرض الصورة بألوانها الأصلية. بعدها نترك العرض كما اخترته
+			if A.fresh then
+				view = 1
+				A.fresh = false
+			end
 			buildPalette()
 			refreshLayers()
 			refreshStep()
 			repaintAll()
-			log((tr(("جاهز: %d خطوة | شبكة %dx%d. اسحب الإطار فوق اللوحة (🔓) ثم اقفله 🔒 وارسم بيدك."),
-				("Ready: %d steps | grid %dx%d. Drag the frame over the canvas (🔓), lock it 🔒 and draw by hand.")):format(
-				#A.steps, A.cols, A.rows)) .. ((previewNote ~= "") and ("\n" .. previewNote) or ""))
+			local extra = ""
+			if not hasAsset then
+				extra = tr(" | منفّذك لا يعرض الصورة نفسها، فتُعرض بمربعات بألوانها الحقيقية.",
+					" | Your executor can't show the image itself, so it is shown as true-color blocks.")
+			end
+			log(tr(("جاهز: %d خطوة | شبكة %dx%d | العرض الحالي: صورة بألوانها الأصلية. زر «العرض» يبدّل بين صورة/خطوة/حدود."),
+				("Ready: %d steps | grid %dx%d | current view: original-color image. The View button cycles image/step/edges.")):format(
+				#A.steps, A.cols, A.rows) .. extra)
 		end)
 		busy = false
 		if not ok then error(err, 0) end
@@ -1530,20 +1489,11 @@ end
 --=========================================================
 -- 10) تحميل + ضبط تلقائي
 --=========================================================
-local cache = { url = nil, img = nil, body = nil, asset = nil, assetOK = nil, why = nil }
+local cache = { url = nil, img = nil, body = nil, asset = nil, want = nil }
 
-local function describePreview()
-	if useFile() then
-		previewNote = tr("المعاينة: ملف ✔ (إن بقيت فارغة اضغط «المصدر» لـ بكسل)",
-			"Preview: FILE ✔ (if blank, press Source → PIXELS)")
-	elseif hasAsset and not assetOK and srcMode == 1 then
-		previewNote = tr("المعاينة: بكسل (الملف لم يُحمَّل في منفّذك)", "Preview: PIXELS (file did not load on your executor)")
-	elseif not hasAsset then
-		previewNote = tr("المعاينة: بكسل (", "Preview: PIXELS (") .. tostring(cache.why or "no file support") .. ")"
-	else
-		previewNote = tr("المعاينة: بكسل", "Preview: PIXELS")
-	end
-	if thumbWarn ~= "" then previewNote = previewNote .. "\n" .. thumbWarn end
+-- حجم صورة التحليل المطلوب حسب الدقة (200 على الأقل)
+local function wantSize()
+	return math.clamp(math.ceil(detail), 200, 480)
 end
 
 local function doLoad()
@@ -1558,52 +1508,32 @@ local function doLoad()
 	spawnSafe(function()
 		local success = false
 		local ok, err = pcall(function()
+			local want = wantSize()
+			local newImage = (cache.url ~= url)
 			local img, body
-			if cache.url == url and cache.img then
+			if cache.url == url and cache.img and (cache.want or 0) >= want then
 				img, body = cache.img, cache.body
 			else
-				img, body = loadAnalysis(url)
+				img, body = loadAnalysis(url, want)
 				if not img then
 					log(tr("فشل التحميل: ", "Load failed: ") .. tostring(body)
 						.. tr(" | تأكد أن الرابط صورة مباشرة.", " | make sure it's a direct image link."))
 					return
 				end
-				cache.url, cache.img, cache.body = url, img, body
-				cache.asset, cache.assetOK, cache.why = nil, nil, nil
+				local keepAsset = (cache.url == url) and cache.asset or nil
+				cache.url, cache.img, cache.body, cache.want = url, img, body, want
+				cache.asset = keepAsset
 			end
 			A.img = img
-
-			-- نسخة العرض (ملف) + التحقق من أنها تُحمَّل فعلاً
+			if newImage then A.fresh = true end
+			-- نسخة العرض (دقة عالية)
 			if not cache.asset then
 				log(tr("جارٍ تجهيز صورة العرض...", "Preparing the display image..."))
-				local big = fetchPNG(url, 768, 768) or body
-				local asset, why = writeAsset(big)
-				cache.asset = asset or false
-				cache.why = why
-				cache.assetOK = nil
+				local big = fetchPNG(url, 1024, 1024) or fetchPNG(url, 768, 768) or body
+				cache.asset = writeAsset(big) or false
 			end
 			hasAsset = cache.asset and true or false
 			imgLabel.Image = cache.asset or ""
-			if hasAsset then
-				if cache.assetOK == nil then
-					log(tr("جارٍ التحقق من تحميل الصورة...", "Verifying the image loads..."))
-					-- نجعلها "ظاهرة" وشفافة تماماً أثناء التحقق كي يبدأ التحميل
-					imgLabel.Visible = true
-					imgLabel.ImageTransparency = 0.99
-					cache.assetOK = imageLoaded(imgLabel, 6)
-					if not cache.assetOK then cache.why = "not loaded" end
-				end
-				assetOK = cache.assetOK
-			else
-				assetOK = false
-			end
-			if url:find("encrypted%-tbn", 1) or url:find("gstatic%.com/images", 1) then
-				thumbWarn = tr("⚠️ هذا رابط مصغّرة من جوجل (دقة منخفضة وتشويش). افتح الصورة بالحجم الكامل وانسخ رابطها لتصير أوضح.",
-					"⚠️ Google thumbnail link (low-res, noisy). Open the full-size image and copy that link for a sharper result.")
-			else
-				thumbWarn = ""
-			end
-			describePreview()
 			success = true
 		end)
 		busy = false
@@ -1843,9 +1773,16 @@ r1.btn(function() return tr("تحميل ▶", "LOAD ▶") end, doLoad, Color3.fr
 local detailBox = r1.box("100")
 detailBox.FocusLost:Connect(function()
 	local v = tonumber(detailBox.Text) or 100
-	detail = math.clamp(math.floor(v), 20, 160)
+	detail = math.clamp(math.floor(v), 20, MAX_DETAIL)
 	detailBox.Text = tostring(detail)
-	if A.img then runAnalysis() end
+	if A.img then
+		-- الدقة أعلى من الصورة المحمّلة؟ نحمّل نسخة أكبر تلقائياً
+		if cache.url and (cache.want or 0) < wantSize() then
+			doLoad()
+		else
+			runAnalysis()
+		end
+	end
 end)
 r1.btn(function() return lang == "ar" and "EN" or "AR" end, function()
 	lang = (lang == "ar") and "en" or "ar"
@@ -1855,7 +1792,7 @@ end, Color3.fromRGB(80, 80, 95))
 
 -- الحالة
 statusLbl = new("TextLabel")
-statusLbl.Size = UDim2.new(1, -6, 0, 104)
+statusLbl.Size = UDim2.new(1, -6, 0, 62)
 statusLbl.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
 statusLbl.BorderSizePixel = 0
 statusLbl.TextColor3 = Color3.fromRGB(160, 200, 255)
@@ -1882,11 +1819,11 @@ log = function(m)
 	m = tostring(m)
 	print("[DMP] " .. m)
 	if statusLbl then
-		pcall(function() statusLbl.Text = string.sub(m, 1, 900) end)
+		pcall(function() statusLbl.Text = string.sub(m, 1, 300) end)
 	end
 end
-log(tr("1) الصق الرابط 2) تحميل 3) ضبط تلقائي أو افتح 🔓 واسحب الإطار فوق اللوحة 4) اقفل 🔒 وارسم بيدك",
-	"1) Paste the link 2) LOAD 3) Auto-fit, or unlock 🔓 and drag the frame over the canvas 4) Lock 🔒 and draw by hand"))
+log(tr("1) الصق الرابط 2) تحميل 3) ضبط تلقائي أو افتح 🔓 واسحب الإطار فوق اللوحة 4) اقفل 🔒 وارسم بيدك. الدقة (الخانة بجانب تحميل) حتى " .. MAX_DETAIL,
+	"1) Paste the link 2) LOAD 3) Auto-fit, or unlock 🔓 and drag the frame over the canvas 4) Lock 🔒 and draw by hand. Detail (box next to LOAD) up to " .. MAX_DETAIL))
 
 -- الشفافية
 local r2 = makeRow({ 1, 2, 1 })
@@ -1908,7 +1845,7 @@ r3.btn(function() return tr("حجم −", "Size −") end, function()
 	ovW = math.max(80, math.floor(ovW * 0.95))
 	applyOverlay()
 end)
-r3.btn(function() return tr("ضبط تلقائي", "AUTO-FIT") end, autoFit, Color3.fromRGB(150, 100, 40))
+r3.btn(function() return tr("⌖ ضبط تلقائي", "⌖ AUTO-FIT") end, autoFit, Color3.fromRGB(150, 100, 40))
 r3.btn(function() return tr("حجم +", "Size +") end, function()
 	ovW = math.floor(ovW * 1.05) + 1
 	applyOverlay()
@@ -1949,20 +1886,8 @@ end, function()
 	repaintAll()
 end, Color3.fromRGB(70, 110, 100))
 
--- مصدر الصورة (جديد): تلقائي | ملف | بكسل
-local r5b = makeRow({ 1 })
-r5b.btn(function()
-	return tr("المصدر: ", "Source: ") .. ((lang == "ar") and SRC_AR[srcMode] or SRC_EN[srcMode])
-		.. tr("  (اضغط للتبديل إن كانت الصورة لا تظهر)", "  (tap to switch if the image doesn't show)")
-end, function()
-	srcMode = srcMode % 3 + 1
-	describePreview()
-	refreshLayers()
-	repaintAll()
-	log(previewNote)
-end, Color3.fromRGB(120, 80, 60))
-
 -- ألوان | تجاهل الأبيض | لون الدليل
+-- (ألوان وتجاهل الأبيض يؤثران على الخطوات فقط، وليس على عرض الصورة)
 local r6 = makeRow({ 1, 1.2, 1 })
 r6.btn(function() return tr("ألوان: ", "Colors: ") .. COLORS[colorsIdx] end, function()
 	colorsIdx = colorsIdx % #COLORS + 1
@@ -2095,5 +2020,5 @@ applyView()
 refreshStep()
 repaintAll()
 
-print(("[DMP] Draw Helper v%s ready | local only (no game remotes/modules touched) | file-preview-supported=%s"):format(
+print(("[DMP] Draw Helper v%s ready | local only (no game remotes/modules touched) | asset=%s"):format(
 	VERSION, tostring(writefile ~= nil and gca ~= nil)))
