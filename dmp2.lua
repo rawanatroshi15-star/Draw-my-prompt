@@ -1,28 +1,30 @@
 --[[=========================================================
-  DMP Draw Helper v6.1  |  Trace overlay (LOCAL ONLY)
+  DMP Draw Helper v6.2  |  Trace overlay (LOCAL ONLY)
   مساعد رسم: لا يرسم ولا يتدخل في اللعبة إطلاقاً.
 
-  v6.1 (مقارنة بـ v6.0):
-   1) الألوان الأصلية: بعد التحميل يفتح على عرض "صورة" بألوانها
-      الأصلية بدون أي تعديل. (قبل ذلك كان يفتح على "خطوة" ويُظهر
-      لوناً واحداً فقط من الباليت، فتبدو الصورة أبيض وأسود)
-   2) الدقة (Detail): حتى 480 بدل 160. الصورة تُحمَّل أكبر تلقائياً
-      عند رفع الرقم (200 → حتى 480 بكسل).
-   3) إذا المنفّذ لا يدعم عرض الصورة الأصلية (getcustomasset):
-      يرسم ألوان الصورة الحقيقية بمربعات (بدون باليت وبدون
-      "تجاهل الأبيض") مع دمج المربعات رأسياً حتى لا تتجاوز الحد.
-   4) إصلاح "التشويش": الطبقات كانت تُقطع عند 3500 مستطيل فتظهر
-      ناقصة. الآن دمج أفقي + رأسي وحد 6000 مع تنبيه عند القص.
-   5) تحليل أسرع للدقة العالية (عينة للباليت + تمرير للواجهة).
-   6) تغيير الألوان/الدقة لا يغيّر العرض الذي تستخدمه بعد الآن.
+  v6.2 (مقارنة بـ v6.1):
+   1) عرض «صورة»: يتأكد الآن أن Roblox حمّل الصورة فعلاً
+      (IsLoaded / PreloadAsync) وليس فقط أن getcustomasset أعاد نصاً.
+      إذا فشلت يجرّب حجماً أصغر، وإن فشلت كلها يعرض الألوان الحقيقية
+      بمربعات تلقائياً بدل أن يختفي العرض ويبقى فارغاً.
+   2) «صورة» هو العرض الافتراضي دائماً: عند كل تحميل، وزر جديد
+      «عرض الصورة» للرجوع مباشرة بدل الضغط على «العرض» عدة مرات.
+   3) إصلاح: إذا التحليل قال «لا يوجد شيء للرسم» (صورة فاتحة/بيضاء)
+      كانت الصورة لا تظهر أبداً. الآن تظهر دائماً.
+   4) إصلاح: اسم زر «العرض» يتغير فوراً (كان ينتظر انتهاء بناء المربعات).
+   5) إصلاح تضارب: بناء المربعات المتأخر كان يمسح عرض الخطوة/الحدود.
+   6) المربعات: إذا زادت عن الحد يقلّل الدقة بدل قصّ أسفل الصورة.
+   7) يحذف أي نسخة DMP عالقة على الشاشة، ويقبل روابط فيها &amp;،
+      ويجرّب الرابط الأصلي إذا كان PNG وفشلت خدمة التحويل.
 
   لا يستخدم أي Remote ولا Module من اللعبة. الشيء الوحيد الذي
   يقرأه من اللعبة هو أحجام عناصر الواجهة (زر الضبط التلقائي فقط).
 =========================================================]]
 
-local VERSION = "6.1"
+local VERSION = "6.2"
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
+local ContentProvider = game:GetService("ContentProvider")
 local LP = Players.LocalPlayer
 local new = Instance.new
 
@@ -31,6 +33,24 @@ local env = (typeof(getgenv) == "function" and getgenv()) or _G
 if env.DMP_HELPER_KILL then
 	pcall(env.DMP_HELPER_KILL)
 	env.DMP_HELPER_KILL = nil
+end
+
+-- حذف أي نسخة DMP قديمة عالقة على الشاشة (v6.0 / v6.1 ...)
+do
+	local roots = {}
+	if typeof(gethui) == "function" then
+		local okH, h = pcall(gethui)
+		if okH and h then roots[#roots + 1] = h end
+	end
+	local okP, pg = pcall(function() return LP:FindFirstChildOfClass("PlayerGui") end)
+	if okP and pg then roots[#roots + 1] = pg end
+	for _, r in ipairs(roots) do
+		for _, c in ipairs(r:GetChildren()) do
+			if c:IsA("ScreenGui") and string.sub(c.Name, 1, 11) == "DMP_HELPER_" then
+				pcall(function() c:Destroy() end)
+			end
+		end
+	end
 end
 
 local alive = true
@@ -70,7 +90,10 @@ local busy, pending = false, false
 local hasAsset = false
 local A = {}                        -- نتيجة التحليل
 local curStep = 1
+local cache = { url = nil, img = nil, body = nil, asset = nil, lastAsset = nil, assetWhy = nil, want = nil }
 local MAX_FRAMES = 6000
+local DEFAULT_VIEW = 1              -- العرض الافتراضي دائماً: صورة
+local refreshSeq = 0
 
 -- دوال سيتم تعريفها لاحقاً
 local log, refreshLayers, refreshStep, runAnalysis, autoFit, applyOverlay, applyView
@@ -128,7 +151,7 @@ local function urlEncode(s)
 end
 
 local function normalizeUrl(u)
-	u = tostring(u or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	u = tostring(u or ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub("&amp;", "&")
 	-- رابط نتيجة صورة جوجل (imgres) -> الرابط المباشر
 	local direct = u:match("[?&]imgurl=([^&]+)")
 	if direct then
@@ -472,7 +495,7 @@ local pngLooksOk, decodePNG = DEC.pngLooksOk, DEC.decodePNG
 --=========================================================
 -- 4) تحميل الصورة (عبر wsrv.nl لتحويلها إلى PNG) + ملف للعرض
 --=========================================================
-local function fetchPNG(url, w, h)
+local function fetchPNG(url, w, h, allowRaw)
 	local e = urlEncode(url)
 	local list = {
 		("https://wsrv.nl/?url=%s&output=png&w=%d&h=%d&fit=inside&we"):format(e, w, h),
@@ -482,6 +505,12 @@ local function fetchPNG(url, w, h)
 		task.wait(0.05)
 		local body = httpBody(u)
 		if body and pngLooksOk(body) then return body end
+	end
+	-- للعرض فقط: الرابط الأصلي إذا كان PNG وحجمه معقول
+	if allowRaw then
+		task.wait(0.05)
+		local raw = httpBody(url)
+		if raw and #raw <= 3500000 and pngLooksOk(raw) then return raw end
 	end
 	return nil
 end
@@ -630,6 +659,41 @@ corner(handle, 8)
 --=========================================================
 -- 6) سحب موحّد (لوحة التحكم + الإطار + مقبض التكبير)
 --=========================================================
+-- التحقق أن Roblox حمّل الصورة فعلاً (وليس فقط أن getcustomasset أعاد نصاً)
+local function probeImage(asset, timeout)
+	if type(asset) ~= "string" or asset == "" then return false end
+	local prevImg, prevVis, prevTr = imgLabel.Image, imgLabel.Visible, imgLabel.ImageTransparency
+	local prevOv = overlay.Visible
+	overlay.Visible = true              -- بعض الأجهزة لا تحمّل الصورة وهي مخفية
+	imgLabel.ImageTransparency = 1
+	imgLabel.Visible = true
+	imgLabel.Image = asset
+	local status = nil
+	task.spawn(function()
+		pcall(function()
+			ContentProvider:PreloadAsync({ imgLabel }, function(_, st) status = st end)
+		end)
+	end)
+	local ok = false
+	local t0 = os.clock()
+	while alive and os.clock() - t0 < (timeout or 4) do
+		local okL, loaded = pcall(function() return imgLabel.IsLoaded end)
+		if (okL and loaded == true) or status == Enum.AssetFetchStatus.Success then
+			ok = true
+			break
+		end
+		if status == Enum.AssetFetchStatus.Failure or status == Enum.AssetFetchStatus.TimedOut then
+			break
+		end
+		task.wait(0.1)
+	end
+	overlay.Visible = prevOv
+	imgLabel.Visible = prevVis
+	imgLabel.ImageTransparency = prevTr
+	if not ok then imgLabel.Image = prevImg end
+	return ok
+end
+
 local drag = nil
 local function beginDrag(input, onMove)
 	drag = { input = input, start = input.Position, onMove = onMove }
@@ -794,13 +858,46 @@ local function buildEdgeLayer(layer)
 	end
 end
 
--- الألوان الأصلية بمربعات (عندما لا يدعم المنفّذ عرض الصورة نفسها)
-local function quantGrid(step, cols, rows)
+-- الألوان الأصلية بمربعات (عندما لا يعرض المنفّذ الصورة نفسها)
+-- دمج خلايا (f x f) عند الحاجة حتى لا تُقصّ الصورة من الأسفل
+local function coarsen(f)
+	if f == 1 then return A.cells, A.cols, A.rows end
+	local src, cols, rows = A.cells, A.cols, A.rows
+	local c2, r2 = math.ceil(cols / f), math.ceil(rows / f)
+	local out = {}
+	for gy = 0, r2 - 1 do
+		local row = {}
+		out[gy] = row
+		for gx = 0, c2 - 1 do
+			local sr, sg, sb, n = 0, 0, 0, 0
+			for dy = 0, f - 1 do
+				local line = src[gy * f + dy]
+				if line then
+					for dx = 0, f - 1 do
+						local c = line[gx * f + dx]
+						if c then
+							sr = sr + c[1]
+							sg = sg + c[2]
+							sb = sb + c[3]
+							n = n + 1
+						end
+					end
+				end
+			end
+			if n < 1 then n = 1 end
+			row[gx] = { sr / n, sg / n, sb / n }
+		end
+		if gy % 20 == 0 then task.wait() end
+	end
+	return out, c2, r2
+end
+
+local function quantGrid(step, cells, cols, rows)
 	local g = {}
 	local half = step / 2
 	local floor, min = math.floor, math.min
 	for gy = 0, rows - 1 do
-		local line, row = A.cells[gy], {}
+		local line, row = cells[gy], {}
 		g[gy] = row
 		for gx = 0, cols - 1 do
 			local c = line[gx]
@@ -828,26 +925,43 @@ local function gridRuns(grid, cols)
 	end
 end
 
+-- { دمج الخلايا, خطوة التكميم }: من الأدق إلى الأخف
+local TRUE_PLAN = {
+	{ 1, 8 }, { 1, 16 }, { 1, 24 }, { 1, 40 }, { 2, 16 }, { 2, 24 },
+	{ 2, 40 }, { 3, 24 }, { 3, 40 }, { 4, 40 }, { 4, 64 }, { 6, 64 },
+}
+
 local function buildTrueLayer(layer)
 	if not A.cells then
 		clearLayer(layer)
 		return
 	end
-	local cols, rows = A.cols, A.rows
-	local grid, usedStep
-	for _, step in ipairs({ 8, 16, 24, 40, 64, 96 }) do
-		grid = quantGrid(step, cols, rows)
-		usedStep = step
-		local n = buildRects(nil, cols, rows, gridRuns(grid, cols), nil, true)
+	local mySeq = refreshSeq
+	local coarse = {}
+	local grid, gc, gr, usedStep, usedF
+	for _, plan in ipairs(TRUE_PLAN) do
+		local f, step = plan[1], plan[2]
+		local c = coarse[f]
+		if not c then
+			local cells, cc, rr = coarsen(f)
+			c = { cells = cells, cols = cc, rows = rr }
+			coarse[f] = c
+		end
+		local g = quantGrid(step, c.cells, c.cols, c.rows)
+		grid, gc, gr, usedStep, usedF = g, c.cols, c.rows, step, f
+		local n = buildRects(nil, gc, gr, gridRuns(g, gc), nil, true)
 		if n <= MAX_FRAMES then break end
 		task.wait()
+		if mySeq ~= refreshSeq or not alive then return end
 	end
+	-- تغيّر العرض أثناء الحساب؟ لا نكتب فوق طبقة غيرنا
+	if mySeq ~= refreshSeq or not alive then return end
 	local floor = math.floor
 	local function colorOf(k)
 		return Color3.fromRGB(floor(k / 65536), floor(k / 256) % 256, k % 256)
 	end
-	local n, trunc = buildRects(layer, cols, rows, gridRuns(grid, cols), colorOf, false)
-	A.trueInfo = ("blocks=%d step=%d"):format(n, usedStep)
+	local n, trunc = buildRects(layer, gc, gr, gridRuns(grid, gc), colorOf, false)
+	A.trueInfo = ("blocks=%d step=%d merge=%d"):format(n, usedStep, usedF)
 	if trunc then
 		log(tr("تنبيه: الصورة كبيرة جداً لعرضها بمربعات فقُصّ جزء منها. قلّل الدقة.",
 			"Warning: image too big to show as blocks, part was cut. Lower the detail."))
@@ -913,6 +1027,7 @@ applyView = function()
 end
 
 refreshLayers = function()
+	refreshSeq = refreshSeq + 1
 	placeHosts()
 	if view == 2 then
 		local st = A.steps and A.steps[curStep]
@@ -1097,7 +1212,13 @@ local function analyze()
 			end
 		end
 	end
-	if #px < 6 then return false, "nothing" end
+	if #px < 6 then
+		-- الصورة فاتحة جداً: نحتفظ بالخلايا حتى يظهر العرض (صورة/مربعات) رغم ذلك
+		A.cols, A.rows, A.cells = cols, rows, cells
+		A.region = { fx, fy, fw, fh }
+		A.label, A.pal, A.steps, A.edge, A.zoneCells = nil, nil, nil, nil, nil
+		return false, "nothing"
+	end
 
 	-- الباليت تُحسب من عينة (أسرع بكثير في الدقة العالية)
 	local samplePx = px
@@ -1454,28 +1575,25 @@ runAnalysis = function()
 		local ok, err = pcall(function()
 			log(tr("جارٍ تحليل الألوان وترتيب الخطوات...", "Analyzing colors and ordering steps..."))
 			local okA = analyze()
-			if not okA then
-				log(tr("لا يوجد شيء للرسم. جرّب إيقاف «تجاهل الأبيض».", "Nothing to draw. Try turning Skip white OFF."))
-				return
-			end
 			curStep = 1
-			-- أول مرة لصورة جديدة: نعرض الصورة بألوانها الأصلية. بعدها نترك العرض كما اخترته
-			if A.fresh then
-				view = 1
-				A.fresh = false
-			end
 			buildPalette()
 			refreshLayers()
 			refreshStep()
 			repaintAll()
+			if not okA then
+				log(tr("لا يوجد شيء للرسم (الصورة فاتحة جداً). جرّب إيقاف «تجاهل الأبيض». الصورة نفسها معروضة.",
+					"Nothing to draw (the image is very light). Try turning Skip white OFF. The image itself is shown."))
+				return
+			end
+			local viewNames = (lang == "ar") and { "صورة", "خطوة", "حدود" } or { "IMAGE", "STEP", "EDGES" }
 			local extra = ""
 			if not hasAsset then
-				extra = tr(" | منفّذك لا يعرض الصورة نفسها، فتُعرض بمربعات بألوانها الحقيقية.",
-					" | Your executor can't show the image itself, so it is shown as true-color blocks.")
+				extra = tr(" | منفّذك لم يعرض الصورة نفسها (" .. tostring(cache.assetWhy or "?") .. ")، فتُعرض بمربعات بألوانها الحقيقية.",
+					" | Your executor did not show the image itself (" .. tostring(cache.assetWhy or "?") .. "), so it is shown as true-color blocks.")
 			end
-			log(tr(("جاهز: %d خطوة | شبكة %dx%d | العرض الحالي: صورة بألوانها الأصلية. زر «العرض» يبدّل بين صورة/خطوة/حدود."),
-				("Ready: %d steps | grid %dx%d | current view: original-color image. The View button cycles image/step/edges.")):format(
-				#A.steps, A.cols, A.rows) .. extra)
+			log(string.format(tr("جاهز: %d خطوة | شبكة %dx%d | العرض الحالي: %s. زر «العرض» يبدّل بين صورة/خطوة/حدود، و«عرض الصورة» يرجعك للصورة.",
+				"Ready: %d steps | grid %dx%d | current view: %s. The View button cycles image/step/edges; 'Show image' returns to the image."),
+				#A.steps, A.cols, A.rows, viewNames[view]) .. extra)
 		end)
 		busy = false
 		if not ok then error(err, 0) end
@@ -1489,15 +1607,51 @@ end
 --=========================================================
 -- 10) تحميل + ضبط تلقائي
 --=========================================================
-local cache = { url = nil, img = nil, body = nil, asset = nil, want = nil }
+-- (cache معرّف في قسم الحالة بالأعلى)
 
 -- حجم صورة التحليل المطلوب حسب الدقة (200 على الأقل)
 local function wantSize()
 	return math.clamp(math.ceil(detail), 200, 480)
 end
 
+-- نسخة العرض: تكتب ملفاً + getcustomasset، ثم تتأكد أن Roblox حمّلتها فعلاً
+local function prepareDisplayAsset(url, body)
+	if not (writefile and gca) then
+		cache.assetWhy = tr("لا يوجد writefile/getcustomasset", "no writefile/getcustomasset")
+		return
+	end
+	log(tr("جارٍ تجهيز صورة العرض...", "Preparing the display image..."))
+	local why = "?"
+	local sizes = { 1024, 512, 256 }
+	for i, s in ipairs(sizes) do
+		local data = fetchPNG(url, s, s, true)
+		if not data and i == #sizes then data = body end
+		if data then
+			local asset = writeAsset(data)
+			if asset then
+				cache.lastAsset = asset
+				log(tr("جارٍ التحقق من ظهور الصورة (" .. s .. "px)...", "Checking that the image displays (" .. s .. "px)..."))
+				if probeImage(asset, 4) then
+					cache.asset = asset
+					cache.assetWhy = nil
+					return
+				end
+				why = tr("Roblox لم يحمّل الصورة (" .. s .. "px)", "Roblox did not load the image (" .. s .. "px)")
+			else
+				why = tr("فشل writefile/getcustomasset", "writefile/getcustomasset failed")
+			end
+		else
+			why = tr("تعذّر تنزيل صورة العرض", "could not download the display image")
+		end
+	end
+	cache.assetWhy = why
+end
+
 local function doLoad()
-	if busy then return end
+	if busy then
+		log(tr("ما زال يعمل... انتظر ثم اضغط تحميل مرة ثانية.", "Still working... wait, then press LOAD again."))
+		return
+	end
 	local url = normalizeUrl(urlBox.Text)
 	if not url:match("^https?://") then
 		log(tr("الرابط غير صحيح (يجب أن يبدأ بـ http). استخدم «نسخ عنوان الصورة» من ديسكورد/جوجل.",
@@ -1509,7 +1663,6 @@ local function doLoad()
 		local success = false
 		local ok, err = pcall(function()
 			local want = wantSize()
-			local newImage = (cache.url ~= url)
 			local img, body
 			if cache.url == url and cache.img and (cache.want or 0) >= want then
 				img, body = cache.img, cache.body
@@ -1520,20 +1673,22 @@ local function doLoad()
 						.. tr(" | تأكد أن الرابط صورة مباشرة.", " | make sure it's a direct image link."))
 					return
 				end
-				local keepAsset = (cache.url == url) and cache.asset or nil
+				local same = (cache.url == url)
+				local keepAsset = same and cache.asset or nil
+				local keepLast = same and cache.lastAsset or nil
 				cache.url, cache.img, cache.body, cache.want = url, img, body, want
-				cache.asset = keepAsset
+				cache.asset, cache.lastAsset = keepAsset, keepLast
 			end
 			A.img = img
-			if newImage then A.fresh = true end
-			-- نسخة العرض (دقة عالية)
+			view = DEFAULT_VIEW             -- دائماً نبدأ بعرض الصورة
 			if not cache.asset then
-				log(tr("جارٍ تجهيز صورة العرض...", "Preparing the display image..."))
-				local big = fetchPNG(url, 1024, 1024) or fetchPNG(url, 768, 768) or body
-				cache.asset = writeAsset(big) or false
+				prepareDisplayAsset(url, body)
 			end
 			hasAsset = cache.asset and true or false
 			imgLabel.Image = cache.asset or ""
+			if not hasAsset then clearLayer(maskHost) end
+			applyView()
+			repaintAll()
 			success = true
 		end)
 		busy = false
@@ -1868,13 +2023,27 @@ end, function()
 	repaintAll()
 	if A.img then runAnalysis() end
 end, Color3.fromRGB(60, 90, 120))
+local function setView(v)
+	view = v
+	repaintAll()                        -- اسم الزر يتغير فوراً
+	spawnSafe(function()
+		-- العودة لعرض الصورة: إن كانت الصورة فشلت سابقاً جرّب مرة ثانية
+		if view == 1 and not hasAsset and cache.lastAsset then
+			if probeImage(cache.lastAsset, 2) then
+				cache.asset = cache.lastAsset
+				hasAsset = true
+				imgLabel.Image = cache.asset
+			end
+		end
+		refreshLayers()
+		repaintAll()
+	end)
+end
 r5.btn(function()
 	local names = (lang == "ar") and { "صورة", "خطوة", "حدود" } or { "IMAGE", "STEP", "EDGES" }
 	return tr("العرض: ", "View: ") .. names[view]
 end, function()
-	view = view % 3 + 1
-	refreshLayers()
-	repaintAll()
+	setView(view % 3 + 1)
 end, Color3.fromRGB(100, 70, 150))
 r5.btn(function()
 	local n = GRIDS[gridIdx]
@@ -1986,7 +2155,7 @@ refCap.Parent = card
 bindText(refCap, function() return tr("حجم القلم على اللوحة (بالحجم الحالي للإطار)", "Pen size on canvas (at current frame size)") end)
 
 -- نسخ اللون
-local r8 = makeRow({ 1, 1 })
+local r8 = makeRow({ 1, 1, 1 })
 r8.btn(function() return tr("نسخ اللون (hex)", "Copy color (hex)") end, function()
 	local st = A.steps and A.steps[curStep]
 	if not st then return end
@@ -1999,6 +2168,8 @@ r8.btn(function() return tr("نسخ اللون (hex)", "Copy color (hex)") end, 
 end, Color3.fromRGB(58, 84, 128))
 r8.btn(function() return tr("عرض الخطوة", "Show step") end, function() gotoStep(curStep, true) end,
 	Color3.fromRGB(100, 70, 150))
+r8.btn(function() return tr("عرض الصورة", "Show image") end, function() setView(1) end,
+	Color3.fromRGB(40, 130, 76))
 
 -- شريط الألوان (كل الخطوات)
 paletteFrame = new("Frame")
