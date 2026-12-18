@@ -1,7 +1,10 @@
 --[[=========================================================
-  DMP Draw Helper v6.1  |  Trace overlay (LOCAL ONLY)
+  DMP Draw Helper v6.2  |  Trace overlay (LOCAL ONLY)
   مساعد رسم: لا يرسم ولا يتدخل في اللعبة إطلاقاً.
 
+  v6.2: معاينة البكسل أوضح: وضع «حبر» للرسومات الرصاصية/الأبيض والأسود
+        (يشدّ التباين ويحذف تشويش اللون ويبقي الورقة شفافة)، وتنبيه عند
+        استخدام رابط مصغّرة من جوجل (دقته منخفضة أصلاً).
   v6.1 (إصلاح عرض الصورة):
    - عرض «صورة» كان يعتمد فقط على ملف مكتوب + getcustomasset. إذا فشل صامتاً
      (ملف تالف / المنفّذ لا يحمّله) كانت اللوحة تبقى فارغة.
@@ -22,7 +25,7 @@
   يقرأه من اللعبة هو أحجام عناصر الواجهة (زر الضبط التلقائي فقط).
 =========================================================]]
 
-local VERSION = "6.1"
+local VERSION = "6.2"
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local LP = Players.LocalPlayer
@@ -74,6 +77,7 @@ local srcMode = 1                   -- 1 تلقائي | 2 ملف | 3 بكسل
 local SRC_AR = { "تلقائي", "ملف", "بكسل" }
 local SRC_EN = { "AUTO", "FILE", "PIXELS" }
 local previewNote = ""
+local thumbWarn = ""
 local A = {}                        -- نتيجة التحليل
 local curStep = 1
 local MAX_FRAMES = 3500
@@ -545,7 +549,7 @@ end
 local function imageLoaded(label, timeout)
 	local t0 = os.clock()
 	while os.clock() - t0 < timeout do
-		local ok, loaded = pcall(function() return label.IsLoaded end)
+		local ok, loaded = pcall(function() return label.IsLoaded or label.ContentImageSize.X > 0 end)
 		if ok and loaded then return true end
 		task.wait(0.1)
 	end
@@ -769,40 +773,98 @@ local function buildEdgeLayer(layer)
 end
 
 -- صورة بالألوان الحقيقية من بيانات الصورة المفكوكة (لا تحتاج writefile/getcustomasset)
+local PIXEL_MAX = 4000
+
 local function quant(v, step)
 	local q = math.floor(v / step + 0.5) * step
 	if q > 255 then q = 255 end
+	if q < 0 then q = 0 end
 	return q
 end
 
-local function isNearWhite(c)
-	return c[1] > 240 and c[2] > 240 and c[3] > 240
+-- إحصائيات سريعة: هل الصورة رمادية (رسم رصاص)؟ وما سطوع «الورقة»؟ وأغمق حبر؟
+local function pixelStats()
+	local cells, cols, rows = A.cells, A.cols, A.rows
+	local hist = {}
+	for i = 1, 32 do hist[i] = 0 end
+	local satSum, n = 0, 0
+	for gy = 0, rows - 1 do
+		local line = cells[gy]
+		for gx = 0, cols - 1 do
+			local c = line[gx]
+			local r, g, b = c[1], c[2], c[3]
+			local mx, mn = math.max(r, g, b), math.min(r, g, b)
+			local L = 0.299 * r + 0.587 * g + 0.114 * b
+			local bin = math.clamp(math.floor(L / 8) + 1, 1, 32)
+			hist[bin] = hist[bin] + 1
+			if mx > 30 then satSum = satSum + (mx - mn) / mx end
+			n = n + 1
+		end
+	end
+	-- الورقة = أكثر درجة سطوع تكراراً في النصف الأفتح
+	local paperBin, best = 32, -1
+	for i = 17, 32 do
+		if hist[i] > best then best, paperBin = hist[i], i end
+	end
+	local paperL = paperBin * 8 - 4
+	-- أغمق 1% = أقصى كثافة حبر
+	local acc, loBin, target = 0, 1, n * 0.01
+	for i = 1, 32 do
+		acc = acc + hist[i]
+		if acc >= target then loBin = i break end
+	end
+	local loL = loBin * 8 - 4
+	return {
+		avgSat = satSum / math.max(1, n),
+		paperL = paperL,
+		range = math.max(35, paperL - loL),
+	}
 end
 
--- يمر على الأسطر ويدمج الخلايا المتجاورة المتشابهة؛ cb يعيد true للإيقاف
-local function forEachPixelRun(step, cb)
+-- يرجع دالة تحوّل خلية إلى «مفتاح لون» (r*65536+g*256+b) أو nil إن كانت ورقة بيضاء
+local function makeKeyOf(mode, param, st)
+	if mode == "ink" then
+		local levels = param
+		return function(c)
+			local L = 0.299 * c[1] + 0.587 * c[2] + 0.114 * c[3]
+			local ink = (st.paperL - L) / st.range
+			if ink < 0.10 then return nil end
+			if ink > 1 then ink = 1 end
+			local lv = math.max(1, math.floor(ink * levels + 0.5))
+			local v = math.floor(255 - lv * (225 / levels))
+			return v * 65536 + v * 256 + v
+		end
+	end
+	local step = param
+	return function(c)
+		local r, g, b = c[1], c[2], c[3]
+		local mx, mn = math.max(r, g, b), math.min(r, g, b)
+		if mn > 240 then return nil end
+		if mx > 0 and (mx - mn) / mx < 0.12 then
+			-- شبه رمادي: نُزيل تشويش اللون (بقع بنفسجية/زرقاء من ضغط JPEG)
+			local L = 0.299 * r + 0.587 * g + 0.114 * b
+			r, g, b = L, L, L
+		end
+		return quant(r, step) * 65536 + quant(g, step) * 256 + quant(b, step)
+	end
+end
+
+-- يمر على الأسطر ويدمج الخلايا المتجاورة بنفس المفتاح؛ cb يعيد true للإيقاف
+local function forEachPixelRun(keyOf, cb)
 	local cols, rows, cells = A.cols, A.rows, A.cells
 	local n = 0
 	for gy = 0, rows - 1 do
 		local line = cells[gy]
 		local gx = 0
 		while gx < cols do
-			local c = line[gx]
-			if isNearWhite(c) then
+			local k = keyOf(line[gx])
+			if not k then
 				gx = gx + 1
 			else
-				local qr, qg, qb = quant(c[1], step), quant(c[2], step), quant(c[3], step)
 				local first = gx
-				while gx + 1 < cols do
-					local c2 = line[gx + 1]
-					if isNearWhite(c2) then break end
-					if quant(c2[1], step) ~= qr or quant(c2[2], step) ~= qg or quant(c2[3], step) ~= qb then
-						break
-					end
-					gx = gx + 1
-				end
+				while gx + 1 < cols and keyOf(line[gx + 1]) == k do gx = gx + 1 end
 				n = n + 1
-				if cb and cb(first, gy, gx - first + 1, qr, qg, qb) then return n end
+				if cb and cb(first, gy, gx - first + 1, k) then return n end
 				gx = gx + 1
 			end
 		end
@@ -815,23 +877,34 @@ local function buildPixelLayer(layer)
 	local tok = layerTok[layer]
 	if not A.cells then return end
 	local cols, rows = A.cols, A.rows
+	local st = pixelStats()
 
-	-- نختار أدق تكميم لا يتجاوز الحد الأقصى للعناصر
-	local steps = { 8, 16, 28, 44, 64, 96 }
-	local chosen = steps[#steps]
-	for _, s in ipairs(steps) do
-		if forEachPixelRun(s, nil) <= MAX_FRAMES then chosen = s break end
+	-- نختار أدق إعداد لا يتجاوز الحد الأقصى للعناصر
+	local keyOf
+	if st.avgSat < 0.12 then
+		for _, lv in ipairs({ 6, 4, 3, 2 }) do
+			keyOf = makeKeyOf("ink", lv, st)
+			if forEachPixelRun(keyOf, nil) <= PIXEL_MAX then break end
+		end
+	else
+		for _, step in ipairs({ 8, 16, 28, 44, 64, 96 }) do
+			keyOf = makeKeyOf("color", step, st)
+			if forEachPixelRun(keyOf, nil) <= PIXEL_MAX then break end
+		end
 	end
 
 	local created = 0
-	forEachPixelRun(chosen, function(x, y, w, r, g, b)
+	forEachPixelRun(keyOf, function(x, y, w, k)
+		local r = math.floor(k / 65536)
+		local g = math.floor(k / 256) % 256
+		local b = k % 256
 		addRun(layer, x, y, w, Color3.fromRGB(r, g, b), cols, rows)
 		created = created + 1
 		if created % 400 == 0 then
 			task.wait()
 			if layerTok[layer] ~= tok then return true end
 		end
-		return created >= MAX_FRAMES
+		return created >= PIXEL_MAX
 	end)
 end
 
@@ -1470,6 +1543,7 @@ local function describePreview()
 	else
 		previewNote = tr("المعاينة: بكسل", "Preview: PIXELS")
 	end
+	if thumbWarn ~= "" then previewNote = previewNote .. "\n" .. thumbWarn end
 end
 
 local function doLoad()
@@ -1515,13 +1589,19 @@ local function doLoad()
 					log(tr("جارٍ التحقق من تحميل الصورة...", "Verifying the image loads..."))
 					-- نجعلها "ظاهرة" وشفافة تماماً أثناء التحقق كي يبدأ التحميل
 					imgLabel.Visible = true
-					imgLabel.ImageTransparency = 1
-					cache.assetOK = imageLoaded(imgLabel, 4)
+					imgLabel.ImageTransparency = 0.99
+					cache.assetOK = imageLoaded(imgLabel, 6)
 					if not cache.assetOK then cache.why = "not loaded" end
 				end
 				assetOK = cache.assetOK
 			else
 				assetOK = false
+			end
+			if url:find("encrypted%-tbn", 1) or url:find("gstatic%.com/images", 1) then
+				thumbWarn = tr("⚠️ هذا رابط مصغّرة من جوجل (دقة منخفضة وتشويش). افتح الصورة بالحجم الكامل وانسخ رابطها لتصير أوضح.",
+					"⚠️ Google thumbnail link (low-res, noisy). Open the full-size image and copy that link for a sharper result.")
+			else
+				thumbWarn = ""
 			end
 			describePreview()
 			success = true
@@ -1775,7 +1855,7 @@ end, Color3.fromRGB(80, 80, 95))
 
 -- الحالة
 statusLbl = new("TextLabel")
-statusLbl.Size = UDim2.new(1, -6, 0, 72)
+statusLbl.Size = UDim2.new(1, -6, 0, 104)
 statusLbl.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
 statusLbl.BorderSizePixel = 0
 statusLbl.TextColor3 = Color3.fromRGB(160, 200, 255)
@@ -1802,7 +1882,7 @@ log = function(m)
 	m = tostring(m)
 	print("[DMP] " .. m)
 	if statusLbl then
-		pcall(function() statusLbl.Text = string.sub(m, 1, 320) end)
+		pcall(function() statusLbl.Text = string.sub(m, 1, 900) end)
 	end
 end
 log(tr("1) الصق الرابط 2) تحميل 3) ضبط تلقائي أو افتح 🔓 واسحب الإطار فوق اللوحة 4) اقفل 🔒 وارسم بيدك",
