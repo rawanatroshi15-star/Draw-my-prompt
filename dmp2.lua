@@ -1,6 +1,15 @@
 --[[=========================================================
-  DMP Draw Helper v6.0  |  Trace overlay (LOCAL ONLY)
+  DMP Draw Helper v6.1  |  Trace overlay (LOCAL ONLY)
   مساعد رسم: لا يرسم ولا يتدخل في اللعبة إطلاقاً.
+
+  v6.1 (إصلاح عرض الصورة):
+   - عرض «صورة» كان يعتمد فقط على ملف مكتوب + getcustomasset. إذا فشل صامتاً
+     (ملف تالف / المنفّذ لا يحمّله) كانت اللوحة تبقى فارغة.
+   - الآن: يتحقق من الملف (قراءة عكسية) ومن تحميله فعلياً (IsLoaded).
+     وإن فشل يعرض الصورة تلقائياً بالألوان الحقيقية (فسيفساء بكسل) من
+     بيانات الصورة المفكوكة — تعمل على أي منفّذ بدون writefile.
+   - زر جديد «المصدر»: تلقائي / ملف / بكسل (للتبديل اليدوي).
+   - استبدال رموز لا يدعمها الخط (كانت تظهر مربعاً ▯).
 
   * يعرض الصورة فوق اللوحة بشفافية خفيفة (أنت فقط تراها).
   * يحلل الصورة ويعطيك خطوات رسم مرتبة: اللون + hex + سمك القلم
@@ -13,7 +22,7 @@
   يقرأه من اللعبة هو أحجام عناصر الواجهة (زر الضبط التلقائي فقط).
 =========================================================]]
 
-local VERSION = "6.0"
+local VERSION = "6.1"
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local LP = Players.LocalPlayer
@@ -59,7 +68,12 @@ local GUIDES = {
 local guideIdx = 1
 local detail = 100
 local busy, pending = false, false
-local hasAsset = false
+local hasAsset = false              -- هل يوجد ملف صورة للعرض؟
+local assetOK = false               -- هل تحقّقنا أنه يُحمَّل فعلاً؟
+local srcMode = 1                   -- 1 تلقائي | 2 ملف | 3 بكسل
+local SRC_AR = { "تلقائي", "ملف", "بكسل" }
+local SRC_EN = { "AUTO", "FILE", "PIXELS" }
+local previewNote = ""
 local A = {}                        -- نتيجة التحليل
 local curStep = 1
 local MAX_FRAMES = 3500
@@ -148,7 +162,7 @@ local function httpBody(url)
 end
 
 --=========================================================
--- 3) PNG decoder (نفس الذي في سكربتك)
+-- 3) PNG decoder
 --=========================================================
 local DEC = (function()
 local LBASE  = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258}
@@ -506,15 +520,36 @@ end
 -- نسخة أكبر للعرض فقط (لا تُفك) تُكتب كملف ثم getcustomasset
 local gca = getcustomasset or getsynasset
 local fileCounter = 0
+
+-- يعيد: assetString أو nil + سبب الفشل
 local function writeAsset(body)
-	if not (writefile and gca) then return nil end
+	if not writefile then return nil, "writefile" end
+	if not gca then return nil, "getcustomasset" end
 	fileCounter = fileCounter + 1
 	local name = ("dmp_helper_%d_%d.png"):format(os.time(), fileCounter)
-	if not pcall(writefile, name, body) then return nil end
+	if not pcall(writefile, name, body) then return nil, "writefile failed" end
 	written[#written + 1] = name
+	-- تحقق: بعض المنفّذات تُتلف البايتات الثنائية عند الكتابة
+	if readfile then
+		local okR, back = pcall(readfile, name)
+		if okR and type(back) == "string" and back ~= body then
+			return nil, ("file corrupted (%d vs %d bytes)"):format(#back, #body)
+		end
+	end
 	local ok, asset = pcall(gca, name)
 	if ok and type(asset) == "string" and asset ~= "" then return asset end
-	return nil
+	return nil, "getcustomasset failed"
+end
+
+-- ينتظر حتى تُحمَّل الصورة فعلاً داخل ImageLabel
+local function imageLoaded(label, timeout)
+	local t0 = os.clock()
+	while os.clock() - t0 < timeout do
+		local ok, loaded = pcall(function() return label.IsLoaded end)
+		if ok and loaded then return true end
+		task.wait(0.1)
+	end
+	return false
 end
 
 --=========================================================
@@ -585,6 +620,7 @@ local function mkHost(z)
 	h.Parent = overlay
 	return h
 end
+local pixelHost = mkHost(2)         -- صورة بالألوان الحقيقية (بديل الملف)
 local maskHost = mkHost(2)
 local edgeHost = mkHost(3)
 
@@ -602,7 +638,7 @@ handle.AnchorPoint = Vector2.new(1, 1)
 handle.Position = UDim2.new(1, 0, 1, 0)
 handle.BackgroundColor3 = Color3.fromRGB(255, 200, 60)
 handle.BorderSizePixel = 0
-handle.Text = "⤡"
+handle.Text = "◢"
 handle.TextColor3 = Color3.new(0, 0, 0)
 handle.Font = Enum.Font.GothamBold
 handle.TextSize = 18
@@ -732,6 +768,73 @@ local function buildEdgeLayer(layer)
 	end
 end
 
+-- صورة بالألوان الحقيقية من بيانات الصورة المفكوكة (لا تحتاج writefile/getcustomasset)
+local function quant(v, step)
+	local q = math.floor(v / step + 0.5) * step
+	if q > 255 then q = 255 end
+	return q
+end
+
+local function isNearWhite(c)
+	return c[1] > 240 and c[2] > 240 and c[3] > 240
+end
+
+-- يمر على الأسطر ويدمج الخلايا المتجاورة المتشابهة؛ cb يعيد true للإيقاف
+local function forEachPixelRun(step, cb)
+	local cols, rows, cells = A.cols, A.rows, A.cells
+	local n = 0
+	for gy = 0, rows - 1 do
+		local line = cells[gy]
+		local gx = 0
+		while gx < cols do
+			local c = line[gx]
+			if isNearWhite(c) then
+				gx = gx + 1
+			else
+				local qr, qg, qb = quant(c[1], step), quant(c[2], step), quant(c[3], step)
+				local first = gx
+				while gx + 1 < cols do
+					local c2 = line[gx + 1]
+					if isNearWhite(c2) then break end
+					if quant(c2[1], step) ~= qr or quant(c2[2], step) ~= qg or quant(c2[3], step) ~= qb then
+						break
+					end
+					gx = gx + 1
+				end
+				n = n + 1
+				if cb and cb(first, gy, gx - first + 1, qr, qg, qb) then return n end
+				gx = gx + 1
+			end
+		end
+	end
+	return n
+end
+
+local function buildPixelLayer(layer)
+	clearLayer(layer)
+	local tok = layerTok[layer]
+	if not A.cells then return end
+	local cols, rows = A.cols, A.rows
+
+	-- نختار أدق تكميم لا يتجاوز الحد الأقصى للعناصر
+	local steps = { 8, 16, 28, 44, 64, 96 }
+	local chosen = steps[#steps]
+	for _, s in ipairs(steps) do
+		if forEachPixelRun(s, nil) <= MAX_FRAMES then chosen = s break end
+	end
+
+	local created = 0
+	forEachPixelRun(chosen, function(x, y, w, r, g, b)
+		addRun(layer, x, y, w, Color3.fromRGB(r, g, b), cols, rows)
+		created = created + 1
+		if created % 400 == 0 then
+			task.wait()
+			if layerTok[layer] ~= tok then return true end
+		end
+		return created >= MAX_FRAMES
+	end)
+end
+
 buildGrid = function()
 	for _, c in ipairs(gridHost:GetChildren()) do c:Destroy() end
 	local n = GRIDS[gridIdx]
@@ -765,10 +868,18 @@ local function placeHosts()
 	local r = A.region
 	local fx, fy, fw, fh = 0, 0, 1, 1
 	if r then fx, fy, fw, fh = r[1], r[2], r[3], r[4] end
-	for _, h in ipairs({ maskHost, edgeHost }) do
+	for _, h in ipairs({ pixelHost, maskHost, edgeHost }) do
 		h.Position = UDim2.fromScale(fx, fy)
 		h.Size = UDim2.fromScale(fw, fh)
 	end
+end
+
+-- هل نعرض الصورة من الملف (ImageLabel) أم من البكسلات؟
+local function useFile()
+	if not hasAsset then return false end
+	if srcMode == 2 then return true end
+	if srcMode == 3 then return false end
+	return assetOK
 end
 
 applyOverlay = function()
@@ -780,9 +891,12 @@ end
 
 applyView = function()
 	local op = opacity
-	imgLabel.Visible = hasAsset and (view == 1 or view == 2)
+	local file = useFile()
+	imgLabel.Visible = file and (view == 1 or view == 2)
 	imgLabel.ImageTransparency = 1 - ((view == 1) and op or op * 0.35)
-	maskHost.Visible = (view == 2) or (view == 1 and not hasAsset)
+	pixelHost.Visible = (view == 1) and not file
+	pixelHost.GroupTransparency = 1 - op
+	maskHost.Visible = (view == 2)
 	maskHost.GroupTransparency = 1 - op
 	edgeHost.Visible = (view == 3)
 	edgeHost.GroupTransparency = 1 - op
@@ -795,11 +909,10 @@ refreshLayers = function()
 	if view == 2 then
 		local st = A.steps and A.steps[curStep]
 		if st then buildLabelLayer(maskHost, st.idx) else clearLayer(maskHost) end
-	elseif view == 1 and not hasAsset then
-		buildLabelLayer(maskHost, nil)
 	else
 		clearLayer(maskHost)
 	end
+	if view == 1 and not useFile() then buildPixelLayer(pixelHost) else clearLayer(pixelHost) end
 	if view == 3 then buildEdgeLayer(edgeHost) else clearLayer(edgeHost) end
 	buildGrid()
 	applyView()
@@ -1328,9 +1441,9 @@ runAnalysis = function()
 			refreshLayers()
 			refreshStep()
 			repaintAll()
-			log(tr(("جاهز: %d خطوة | شبكة %dx%d. اسحب الإطار فوق اللوحة (🔓) ثم اقفله 🔒 وارسم بيدك."),
+			log((tr(("جاهز: %d خطوة | شبكة %dx%d. اسحب الإطار فوق اللوحة (🔓) ثم اقفله 🔒 وارسم بيدك."),
 				("Ready: %d steps | grid %dx%d. Drag the frame over the canvas (🔓), lock it 🔒 and draw by hand.")):format(
-				#A.steps, A.cols, A.rows))
+				#A.steps, A.cols, A.rows)) .. ((previewNote ~= "") and ("\n" .. previewNote) or ""))
 		end)
 		busy = false
 		if not ok then error(err, 0) end
@@ -1344,7 +1457,20 @@ end
 --=========================================================
 -- 10) تحميل + ضبط تلقائي
 --=========================================================
-local cache = { url = nil, img = nil, body = nil, asset = nil }
+local cache = { url = nil, img = nil, body = nil, asset = nil, assetOK = nil, why = nil }
+
+local function describePreview()
+	if useFile() then
+		previewNote = tr("المعاينة: ملف ✔ (إن بقيت فارغة اضغط «المصدر» لـ بكسل)",
+			"Preview: FILE ✔ (if blank, press Source → PIXELS)")
+	elseif hasAsset and not assetOK and srcMode == 1 then
+		previewNote = tr("المعاينة: بكسل (الملف لم يُحمَّل في منفّذك)", "Preview: PIXELS (file did not load on your executor)")
+	elseif not hasAsset then
+		previewNote = tr("المعاينة: بكسل (", "Preview: PIXELS (") .. tostring(cache.why or "no file support") .. ")"
+	else
+		previewNote = tr("المعاينة: بكسل", "Preview: PIXELS")
+	end
+end
 
 local function doLoad()
 	if busy then return end
@@ -1368,17 +1494,36 @@ local function doLoad()
 						.. tr(" | تأكد أن الرابط صورة مباشرة.", " | make sure it's a direct image link."))
 					return
 				end
-				cache.url, cache.img, cache.body, cache.asset = url, img, body, nil
+				cache.url, cache.img, cache.body = url, img, body
+				cache.asset, cache.assetOK, cache.why = nil, nil, nil
 			end
 			A.img = img
-			-- نسخة العرض
+
+			-- نسخة العرض (ملف) + التحقق من أنها تُحمَّل فعلاً
 			if not cache.asset then
 				log(tr("جارٍ تجهيز صورة العرض...", "Preparing the display image..."))
 				local big = fetchPNG(url, 768, 768) or body
-				cache.asset = writeAsset(big) or false
+				local asset, why = writeAsset(big)
+				cache.asset = asset or false
+				cache.why = why
+				cache.assetOK = nil
 			end
 			hasAsset = cache.asset and true or false
 			imgLabel.Image = cache.asset or ""
+			if hasAsset then
+				if cache.assetOK == nil then
+					log(tr("جارٍ التحقق من تحميل الصورة...", "Verifying the image loads..."))
+					-- نجعلها "ظاهرة" وشفافة تماماً أثناء التحقق كي يبدأ التحميل
+					imgLabel.Visible = true
+					imgLabel.ImageTransparency = 1
+					cache.assetOK = imageLoaded(imgLabel, 4)
+					if not cache.assetOK then cache.why = "not loaded" end
+				end
+				assetOK = cache.assetOK
+			else
+				assetOK = false
+			end
+			describePreview()
 			success = true
 		end)
 		busy = false
@@ -1630,7 +1775,7 @@ end, Color3.fromRGB(80, 80, 95))
 
 -- الحالة
 statusLbl = new("TextLabel")
-statusLbl.Size = UDim2.new(1, -6, 0, 62)
+statusLbl.Size = UDim2.new(1, -6, 0, 72)
 statusLbl.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
 statusLbl.BorderSizePixel = 0
 statusLbl.TextColor3 = Color3.fromRGB(160, 200, 255)
@@ -1657,7 +1802,7 @@ log = function(m)
 	m = tostring(m)
 	print("[DMP] " .. m)
 	if statusLbl then
-		pcall(function() statusLbl.Text = string.sub(m, 1, 260) end)
+		pcall(function() statusLbl.Text = string.sub(m, 1, 320) end)
 	end
 end
 log(tr("1) الصق الرابط 2) تحميل 3) ضبط تلقائي أو افتح 🔓 واسحب الإطار فوق اللوحة 4) اقفل 🔒 وارسم بيدك",
@@ -1683,7 +1828,7 @@ r3.btn(function() return tr("حجم −", "Size −") end, function()
 	ovW = math.max(80, math.floor(ovW * 0.95))
 	applyOverlay()
 end)
-r3.btn(function() return tr("⌖ ضبط تلقائي", "⌖ AUTO-FIT") end, autoFit, Color3.fromRGB(150, 100, 40))
+r3.btn(function() return tr("ضبط تلقائي", "AUTO-FIT") end, autoFit, Color3.fromRGB(150, 100, 40))
 r3.btn(function() return tr("حجم +", "Size +") end, function()
 	ovW = math.floor(ovW * 1.05) + 1
 	applyOverlay()
@@ -1723,6 +1868,19 @@ end, function()
 	applyView()
 	repaintAll()
 end, Color3.fromRGB(70, 110, 100))
+
+-- مصدر الصورة (جديد): تلقائي | ملف | بكسل
+local r5b = makeRow({ 1 })
+r5b.btn(function()
+	return tr("المصدر: ", "Source: ") .. ((lang == "ar") and SRC_AR[srcMode] or SRC_EN[srcMode])
+		.. tr("  (اضغط للتبديل إن كانت الصورة لا تظهر)", "  (tap to switch if the image doesn't show)")
+end, function()
+	srcMode = srcMode % 3 + 1
+	describePreview()
+	refreshLayers()
+	repaintAll()
+	log(previewNote)
+end, Color3.fromRGB(120, 80, 60))
 
 -- ألوان | تجاهل الأبيض | لون الدليل
 local r6 = makeRow({ 1, 1.2, 1 })
@@ -1857,5 +2015,5 @@ applyView()
 refreshStep()
 repaintAll()
 
-print(("[DMP] Draw Helper v%s ready | local only (no game remotes/modules touched) | asset=%s"):format(
+print(("[DMP] Draw Helper v%s ready | local only (no game remotes/modules touched) | file-preview-supported=%s"):format(
 	VERSION, tostring(writefile ~= nil and gca ~= nil)))
