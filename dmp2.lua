@@ -1,6 +1,16 @@
 --[[=========================================================
-  DMP Draw Helper v6.3  |  R_kurd99  |  Trace overlay (LOCAL ONLY)
+  DMP Draw Helper v6.4  |  R_kurd99  |  Trace overlay (LOCAL ONLY)
   مساعد رسم: لا يرسم ولا يتدخل في اللعبة إطلاقاً.
+
+  v6.4 (إصلاح عدم ظهور الصورة الحقيقية):
+   - السبب: فحص التحميل (IsLoaded) كان يفشل على بعض المنفّذات رغم أن
+     الصورة تُعرض فعلاً، فيتخلى السكربت عنها وينزل إلى المربعات.
+   - الآن إذا فشل الفحص تُعرض الصورة الحقيقية (1024px) بدون تأكيد.
+   - زر جديد «النوع: حقيقية / مربعات» للتبديل يدوياً بين الوضعين.
+   - الفحص نفسه صار يستخدم شفافية 0.98 بدل 1 (الصورة الشفافة تماماً
+     قد لا تحمّلها Roblox).
+   - إصلاح الحرف التالف (�) في آخر رسالة الحالة (قصّ النص كان
+     يقطع حرفاً عربياً من المنتصف).
 
   v6.3 (وضوح الصورة):
    - صورة العرض تُكبَّر على الخادم حتى 1024px مع زيادة حدّة (بدل أن
@@ -27,7 +37,7 @@
   يقرأه من اللعبة هو أحجام عناصر الواجهة (زر الضبط التلقائي فقط).
 =========================================================]]
 
-local VERSION = "6.3"
+local VERSION = "6.4"
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local ContentProvider = game:GetService("ContentProvider")
@@ -98,7 +108,8 @@ local busy, pending = false, false
 local hasAsset = false
 local A = {}                        -- نتيجة التحليل
 local curStep = 1
-local cache = { url = nil, img = nil, body = nil, asset = nil, lastAsset = nil, assetWhy = nil, want = nil }
+local cache = { url = nil, img = nil, body = nil, asset = nil, lastAsset = nil, assetWhy = nil, want = nil,
+	bigAsset = nil, bigW = nil, bigH = nil, unverified = nil, forceBlocks = false }
 local MAX_FRAMES = 6000
 local DEFAULT_VIEW = 1              -- العرض الافتراضي دائماً: صورة
 local refreshSeq = 0
@@ -680,12 +691,13 @@ corner(handle, 8)
 -- 6) سحب موحّد (لوحة التحكم + الإطار + مقبض التكبير)
 --=========================================================
 -- التحقق أن Roblox حمّل الصورة فعلاً (وليس فقط أن getcustomasset أعاد نصاً)
+-- ملاحظة v6.4: الشفافية 0.98 (وليس 1) لأن الصورة الشفافة تماماً قد لا تُحمَّل
 local function probeImage(asset, timeout)
 	if type(asset) ~= "string" or asset == "" then return false end
 	local prevImg, prevVis, prevTr = imgLabel.Image, imgLabel.Visible, imgLabel.ImageTransparency
 	local prevOv = overlay.Visible
 	overlay.Visible = true              -- بعض الأجهزة لا تحمّل الصورة وهي مخفية
-	imgLabel.ImageTransparency = 1
+	imgLabel.ImageTransparency = 0.98
 	imgLabel.Visible = true
 	imgLabel.Image = asset
 	local status = nil
@@ -1622,6 +1634,13 @@ runAnalysis = function()
 			if hasAsset then
 				local size = tostring(cache.assetW or "?") .. "x" .. tostring(cache.assetH or "?")
 				extra = tr(" | صورة أصلية " .. size, " | real image " .. size)
+				if cache.unverified then
+					extra = extra .. tr(" (غير مؤكَّدة، إن ظهرت فارغة اضغط «النوع»)",
+						" (unverified, if blank press Mode)")
+				end
+			elseif cache.forceBlocks then
+				extra = tr(" | وضع المربعات (يدوي). اضغط «النوع» للعودة للصورة الحقيقية.",
+					" | Blocks mode (manual). Press Mode to go back to the real image.")
 			else
 				extra = tr(" | منفّذك لم يعرض الصورة نفسها (" .. tostring(cache.assetWhy or "?") .. ")، فتُعرض بمربعات بألوانها الحقيقية.",
 					" | Your executor did not show the image itself (" .. tostring(cache.assetWhy or "?") .. "), so it is shown as true-color blocks.")
@@ -1658,15 +1677,18 @@ local function pngSize(data)
 end
 
 -- نسخة العرض: تكتب ملفاً + getcustomasset، ثم تتأكد أن Roblox حمّلتها فعلاً
+-- v6.4: إذا فشل الفحص في كل المحاولات نعرض الصورة الحقيقية (1024) بدون تأكيد،
+-- لأن كثيراً من المنفّذات تعرضها فعلاً رغم أن IsLoaded لا يصبح true.
 local function prepareDisplayAsset(url, body)
 	if not (writefile and gca) then
 		cache.assetWhy = tr("لا يوجد writefile/getcustomasset", "no writefile/getcustomasset")
 		return
 	end
 	log(tr("جارٍ تجهيز صورة العرض...", "Preparing the display image..."))
+	cache.bigAsset = nil
 	local why = "?"
-	-- { الحجم, أقصى انتظار بالثواني }: الصورة الكبيرة تحتاج وقتاً على الهاتف
-	local tries = { { 1024, 12 }, { 768, 9 }, { 512, 6 }, { 256, 4 } }
+	-- { الحجم, أقصى انتظار بالثواني }
+	local tries = { { 1024, 7 }, { 512, 5 } }
 	for i, item in ipairs(tries) do
 		local s, limit = item[1], item[2]
 		local data = fetchPNG(url, s, s, true)
@@ -1675,11 +1697,16 @@ local function prepareDisplayAsset(url, body)
 			local asset = writeAsset(data)
 			if asset then
 				cache.lastAsset = asset
+				if not cache.bigAsset then
+					cache.bigAsset = asset
+					cache.bigW, cache.bigH = pngSize(data)
+				end
 				cache.assetW, cache.assetH = pngSize(data)
 				log(tr("جارٍ التحقق من ظهور الصورة (" .. s .. "px)...", "Checking that the image displays (" .. s .. "px)..."))
 				if probeImage(asset, limit) then
 					cache.asset = asset
 					cache.assetWhy = nil
+					cache.unverified = nil
 					return
 				end
 				why = tr("Roblox لم يحمّل الصورة (" .. s .. "px)", "Roblox did not load the image (" .. s .. "px)")
@@ -1689,6 +1716,14 @@ local function prepareDisplayAsset(url, body)
 		else
 			why = tr("تعذّر تنزيل صورة العرض", "could not download the display image")
 		end
+	end
+	-- فشل الفحص: نعرض الصورة الحقيقية بدون تأكيد
+	if cache.bigAsset then
+		cache.asset = cache.bigAsset
+		cache.assetW, cache.assetH = cache.bigW, cache.bigH
+		cache.unverified = true
+		cache.assetWhy = nil
+		return
 	end
 	cache.assetWhy = why
 end
@@ -1722,6 +1757,11 @@ local function doLoad()
 				local same = (cache.url == url)
 				local keepAsset = same and cache.asset or nil
 				local keepLast = same and cache.lastAsset or nil
+				if not same then
+					cache.forceBlocks = false
+					cache.bigAsset = nil
+					cache.unverified = nil
+				end
 				cache.url, cache.img, cache.body, cache.want = url, img, body, want
 				cache.asset, cache.lastAsset = keepAsset, keepLast
 			end
@@ -1730,7 +1770,7 @@ local function doLoad()
 			if not cache.asset then
 				prepareDisplayAsset(url, body)
 			end
-			hasAsset = cache.asset and true or false
+			hasAsset = (cache.asset and not cache.forceBlocks) and true or false
 			imgLabel.Image = cache.asset or ""
 			if not hasAsset then clearLayer(maskHost) end
 			applyView()
@@ -1993,13 +2033,14 @@ end, Color3.fromRGB(80, 80, 95))
 
 -- الحالة
 statusLbl = new("TextLabel")
-statusLbl.Size = UDim2.new(1, -6, 0, 62)
+statusLbl.Size = UDim2.new(1, -6, 0, 80)
 statusLbl.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
 statusLbl.BorderSizePixel = 0
 statusLbl.TextColor3 = Color3.fromRGB(160, 200, 255)
 statusLbl.Font = Enum.Font.Gotham
 statusLbl.TextSize = 11
 statusLbl.TextWrapped = true
+statusLbl.ClipsDescendants = true
 statusLbl.TextXAlignment = Enum.TextXAlignment.Left
 statusLbl.TextYAlignment = Enum.TextYAlignment.Top
 statusLbl.LayoutOrder = nextOrder()
@@ -2020,7 +2061,16 @@ log = function(m)
 	m = tostring(m)
 	print("[DMP] " .. m)
 	if statusLbl then
-		pcall(function() statusLbl.Text = string.sub(m, 1, 300) end)
+		-- قصّ آمن للنص العربي: لا نقطع في منتصف حرف UTF-8 (كان يظهر الرمز �)
+		local n = 460
+		if #m > n then
+			while n > 0 do
+				local b = string.byte(m, n + 1)
+				if b and b >= 128 and b < 192 then n = n - 1 else break end
+			end
+			m = string.sub(m, 1, n)
+		end
+		pcall(function() statusLbl.Text = m end)
 	end
 end
 log(tr("1) الصق الرابط 2) تحميل 3) ضبط تلقائي أو افتح 🔓 واسحب الإطار فوق اللوحة 4) اقفل 🔒 وارسم بيدك. الدقة (الخانة بجانب تحميل) حتى " .. MAX_DETAIL,
@@ -2040,8 +2090,8 @@ r2.btn("+", function()
 	repaintAll()
 end)
 
--- حدّة صورة العرض
-local r2s = makeRow({ 1 })
+-- حدّة صورة العرض + نوع العرض (حقيقية / مربعات)
+local r2s = makeRow({ 1.3, 1 })
 r2s.btn(function()
 	local names = (lang == "ar") and { "عادية", "قوية", "بدون" } or { "normal", "strong", "off" }
 	return tr("حدّة الصورة: ", "Sharpness: ") .. names[sharpIdx]
@@ -2051,10 +2101,40 @@ end, function()
 		return
 	end
 	sharpIdx = sharpIdx % #SHARP + 1
-	cache.asset, cache.lastAsset = nil, nil     -- صورة عرض جديدة
+	cache.asset, cache.lastAsset, cache.bigAsset = nil, nil, nil     -- صورة عرض جديدة
+	cache.unverified = nil
 	repaintAll()
 	if cache.url then doLoad() end
 end, Color3.fromRGB(60, 90, 120))
+r2s.btn(function()
+	return tr("النوع: ", "Mode: ") .. (hasAsset and tr("حقيقية", "real") or tr("مربعات", "blocks"))
+end, function()
+	if busy then
+		log(tr("انتظر حتى ينتهي التحميل أو التحليل.", "Wait for loading/analysis to finish."))
+		return
+	end
+	if hasAsset then
+		cache.forceBlocks = true
+		hasAsset = false
+	else
+		local a = cache.asset or cache.bigAsset or cache.lastAsset
+		if not a then
+			log(tr("لا توجد صورة عرض بعد، اضغط تحميل.", "No display image yet, press LOAD."))
+			return
+		end
+		cache.forceBlocks = false
+		cache.asset = a
+		hasAsset = true
+		imgLabel.Image = a
+	end
+	repaintAll()
+	if A.img then
+		runAnalysis()
+	else
+		refreshLayers()
+		repaintAll()
+	end
+end, Color3.fromRGB(100, 70, 150))
 
 -- الحجم + ضبط تلقائي
 local r3 = makeRow({ 1, 1.6, 1 })
@@ -2090,7 +2170,7 @@ local function setView(v)
 	repaintAll()                        -- اسم الزر يتغير فوراً
 	spawnSafe(function()
 		-- العودة لعرض الصورة: إن كانت الصورة فشلت سابقاً جرّب مرة ثانية
-		if view == 1 and not hasAsset and cache.lastAsset then
+		if view == 1 and not hasAsset and cache.lastAsset and not cache.forceBlocks then
 			if probeImage(cache.lastAsset, 2) then
 				cache.asset = cache.lastAsset
 				hasAsset = true
