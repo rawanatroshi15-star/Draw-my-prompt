@@ -1,43 +1,27 @@
 --[[=========================================================
-  DMP Draw Helper v6.4  |  R_kurd99  |  Trace overlay (LOCAL ONLY)
+  DMP Draw Helper v6.5  |  R_kurd99  |  Trace overlay (LOCAL ONLY)
   مساعد رسم: لا يرسم ولا يتدخل في اللعبة إطلاقاً.
 
-  v6.4 (إصلاح عدم ظهور الصورة الحقيقية):
-   - السبب: فحص التحميل (IsLoaded) كان يفشل على بعض المنفّذات رغم أن
-     الصورة تُعرض فعلاً، فيتخلى السكربت عنها وينزل إلى المربعات.
-   - الآن إذا فشل الفحص تُعرض الصورة الحقيقية (1024px) بدون تأكيد.
-   - زر جديد «النوع: حقيقية / مربعات» للتبديل يدوياً بين الوضعين.
-   - الفحص نفسه صار يستخدم شفافية 0.98 بدل 1 (الصورة الشفافة تماماً
-     قد لا تحمّلها Roblox).
-   - إصلاح الحرف التالف (�) في آخر رسالة الحالة (قصّ النص كان
-     يقطع حرفاً عربياً من المنتصف).
+  v6.5 (حل جذري لمشكلة الصورة الفارغة / المغوّشة):
+   المشكلة: وضع «حقيقية» يعتمد على writefile + getcustomasset وكثير من
+   المنفّذات (أو Roblox) ما يحمّل الصور من الملفات فتطلع فارغة، ووضع
+   المربعات سقفه 6000 مربع فيدمج 3x3 خلايا وتنزل الدقة إلى ~56x100.
 
-  v6.3 (وضوح الصورة):
-   - صورة العرض تُكبَّر على الخادم حتى 1024px مع زيادة حدّة (بدل أن
-     يكبّرها Roblox فتظهر مغوشة)، مع زر «حدّة الصورة».
-   - انتظار أطول قبل النزول إلى حجم أصغر (كان 4 ثوانٍ فقط).
-   - وضع المربعات (إن لم يعرض المنفّذ الصورة) صار بدقة أعلى.
+   الحل: بدائل متتالية تلقائياً بهذا الترتيب:
+   1) بكسلات مباشرة (EditableImage): يرسم البكسلات في الذاكرة بدون أي
+      ملف، مع تكبير بالنعومة (bilinear) وشحذ (sharpen) حتى 1024px.
+   2) تدرّجات ناعمة (UIGradient): كل صف مقسّم لقطع، كل قطعة تدرّج بدقة
+      بكسل كاملة (حتى ~200 عمود) بدون دمج 3x3.
+   3) المربعات القديمة + الملف القديم: خيارات يدوية بزر «النوع».
 
-  v6.2 (مقارنة بـ v6.1):
-   1) عرض «صورة»: يتأكد الآن أن Roblox حمّل الصورة فعلاً
-      (IsLoaded / PreloadAsync) وليس فقط أن getcustomasset أعاد نصاً.
-      إذا فشلت يجرّب حجماً أصغر، وإن فشلت كلها يعرض الألوان الحقيقية
-      بمربعات تلقائياً بدل أن يختفي العرض ويبقى فارغاً.
-   2) «صورة» هو العرض الافتراضي دائماً: عند كل تحميل، وزر جديد
-      «عرض الصورة» للرجوع مباشرة بدل الضغط على «العرض» عدة مرات.
-   3) إصلاح: إذا التحليل قال «لا يوجد شيء للرسم» (صورة فاتحة/بيضاء)
-      كانت الصورة لا تظهر أبداً. الآن تظهر دائماً.
-   4) إصلاح: اسم زر «العرض» يتغير فوراً (كان ينتظر انتهاء بناء المربعات).
-   5) إصلاح تضارب: بناء المربعات المتأخر كان يمسح عرض الخطوة/الحدود.
-   6) المربعات: إذا زادت عن الحد يقلّل الدقة بدل قصّ أسفل الصورة.
-   7) يحذف أي نسخة DMP عالقة على الشاشة، ويقبل روابط فيها &amp;،
-      ويجرّب الرابط الأصلي إذا كان PNG وفشلت خدمة التحويل.
+   زر «النوع» يبدّل: بكسلات ← تدرّج ← مربعات ← ملف.
+   إذا فشل الوضع التلقائي الأول تظهر في الحالة سبب الفشل.
 
   لا يستخدم أي Remote ولا Module من اللعبة. الشيء الوحيد الذي
   يقرأه من اللعبة هو أحجام عناصر الواجهة (زر الضبط التلقائي فقط).
 =========================================================]]
 
-local VERSION = "6.4"
+local VERSION = "6.5"
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local ContentProvider = game:GetService("ContentProvider")
@@ -85,7 +69,8 @@ local function tr(ar, en) if lang == "ar" then return ar end return en end
 --=========================================================
 local locked, shown = true, true
 local opacity = 0.45
-local SHARP = { 1, 2, 0 }            -- حدّة صورة العرض: عادية / قوية / بدون
+local SHARP = { 1, 2, 0 }            -- حدّة صورة الملف (خادم): عادية / قوية / بدون
+local SHARP_K = { 0.4, 0.9, 0 }      -- قوة الشحذ في وضع البكسلات: عادية / قوية / بدون
 local sharpIdx = 1
 local view = 1                      -- 1 صورة | 2 خطوة | 3 حدود
 local GRIDS = { 0, 3, 4, 6, 8 }
@@ -102,22 +87,37 @@ local GUIDES = {
 	Color3.fromRGB(40, 90, 255), Color3.fromRGB(0, 0, 0), Color3.fromRGB(0, 200, 90),
 }
 local guideIdx = 1
-local MAX_DETAIL = 480              -- أقصى دقة (أعمدة)
+local MAX_DETAIL = 480              -- أقصى دقة (أعمدة) لتحليل الخطوات
 local detail = 100
 local busy, pending = false, false
-local hasAsset = false
+local hasAsset = false              -- true = الصورة معروضة في imgLabel (بكسلات أو ملف)
 local A = {}                        -- نتيجة التحليل
 local curStep = 1
 local cache = { url = nil, img = nil, body = nil, asset = nil, lastAsset = nil, assetWhy = nil, want = nil,
-	bigAsset = nil, bigW = nil, bigH = nil, unverified = nil, forceBlocks = false }
-local MAX_FRAMES = 6000
+	bigAsset = nil, bigW = nil, bigH = nil, unverified = nil,
+	edit = nil, editKey = nil, editW = nil, editH = nil, imgId = 0, srcImg = nil, srcBuf = nil }
+local MAX_FRAMES = 6000             -- سقف مربعات وضع «مربعات»
+local GRAD_COLS = 240               -- أقصى أعمدة لوضع التدرّج
+local GRAD_SEG = 20                 -- أقصى نقاط لون في UIGradient (حد Roblox = 20)
+local GRAD_MAX = 3200               -- أقصى عدد قطع تدرّج (أداء)
 local DEFAULT_VIEW = 1              -- العرض الافتراضي دائماً: صورة
 local refreshSeq = 0
+
+-- نوع العرض
+local MODES = { "edit", "grad", "blocks", "file" }
+local MODE_NAME_AR = { edit = "بكسلات", grad = "تدرّج", blocks = "مربعات", file = "ملف" }
+local MODE_NAME_EN = { edit = "Pixels", grad = "Gradient", blocks = "Blocks", file = "File" }
+local MODE_LONG_AR = { edit = "بكسلات مباشرة", grad = "تدرّجات ناعمة", blocks = "مربعات", file = "ملف صورة" }
+local MODE_LONG_EN = { edit = "direct pixels", grad = "smooth gradients", blocks = "blocks", file = "image file" }
+local modeIdx = 1                   -- الوضع الفعلي الحالي
+local modeManual = false            -- اختاره المستخدم يدوياً (لا ينزل تلقائياً)
+local modeWhy = nil                 -- سبب فشل الخيار الأول
 
 -- دوال سيتم تعريفها لاحقاً
 local log, refreshLayers, refreshStep, runAnalysis, autoFit, applyOverlay, applyView
 local updateBrushRef, buildGrid, gotoStep, buildPalette
 local statusLbl, stepLbl, stepSwatch, brushCircle, paletteFrame, stepCountLbl, urlBox
+local buildGradientLayer, ensureHi, modeInfo
 
 --=========================================================
 -- 2) أدوات عامة
@@ -579,7 +579,7 @@ local function loadAnalysis(url, want)
 	return nil, lastErr
 end
 
--- نسخة أكبر للعرض فقط (لا تُفك) تُكتب كملف ثم getcustomasset
+-- نسخة أكبر للعرض فقط (لا تُفك) تُكتب كملف ثم getcustomasset (وضع «ملف»)
 local gca = getcustomasset or getsynasset
 local fileCounter = 0
 local function writeAsset(body)
@@ -617,6 +617,8 @@ local function kill()
 	alive = false
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	conns = {}
+	if cache.edit then pcall(function() cache.edit:Destroy() end) end
+	cache.edit = nil
 	pcall(function() gui:Destroy() end)
 	if delfile then
 		for _, n in ipairs(written) do pcall(delfile, n) end
@@ -690,8 +692,7 @@ corner(handle, 8)
 --=========================================================
 -- 6) سحب موحّد (لوحة التحكم + الإطار + مقبض التكبير)
 --=========================================================
--- التحقق أن Roblox حمّل الصورة فعلاً (وليس فقط أن getcustomasset أعاد نصاً)
--- ملاحظة v6.4: الشفافية 0.98 (وليس 1) لأن الصورة الشفافة تماماً قد لا تُحمَّل
+-- التحقق أن Roblox حمّل الصورة فعلاً (وضع «ملف» فقط)
 local function probeImage(asset, timeout)
 	if type(asset) ~= "string" or asset == "" then return false end
 	local prevImg, prevVis, prevTr = imgLabel.Image, imgLabel.Visible, imgLabel.ImageTransparency
@@ -890,7 +891,7 @@ local function buildEdgeLayer(layer)
 	end
 end
 
--- الألوان الأصلية بمربعات (عندما لا يعرض المنفّذ الصورة نفسها)
+-- الألوان الأصلية بمربعات (وضع «مربعات» اليدوي)
 -- دمج خلايا (f x f) عند الحاجة حتى لا تُقصّ الصورة من الأسفل
 local function coarsen(f)
 	local base = A.hi or A              -- A.hi: خلايا أدق لوضع المربعات
@@ -964,12 +965,18 @@ local TRUE_PLAN = {
 	{ 2, 40 }, { 3, 24 }, { 3, 40 }, { 4, 40 }, { 4, 64 }, { 6, 64 },
 }
 
-local function buildTrueLayer(layer)
-	if not A.cells then
+local function buildBlocksLayer(layer)
+	if not A.img then
 		clearLayer(layer)
 		return
 	end
 	local mySeq = refreshSeq
+	ensureHi()
+	if mySeq ~= refreshSeq or not alive then return end
+	if not (A.hi or A.cells) then
+		clearLayer(layer)
+		return
+	end
 	local coarse = {}
 	local grid, gc, gr, usedStep, usedF
 	for _, plan in ipairs(TRUE_PLAN) do
@@ -995,9 +1002,19 @@ local function buildTrueLayer(layer)
 	end
 	local n, trunc = buildRects(layer, gc, gr, gridRuns(grid, gc), colorOf, false)
 	A.trueInfo = ("blocks=%d step=%d merge=%d"):format(n, usedStep, usedF)
+	A.gradInfo = nil
 	if trunc then
 		log(tr("تنبيه: الصورة كبيرة جداً لعرضها بمربعات فقُصّ جزء منها. قلّل الدقة.",
 			"Warning: image too big to show as blocks, part was cut. Lower the detail."))
+	end
+end
+
+-- الطبقة الملوّنة عندما لا تُعرض الصورة نفسها: تدرّجات (افتراضي) أو مربعات
+local function buildTrueLayer(layer)
+	if MODES[modeIdx] == "grad" then
+		buildGradientLayer(layer)
+	else
+		buildBlocksLayer(layer)
 	end
 end
 
@@ -1123,6 +1140,91 @@ local function sampleCells(img, cols, rows)
 	return cells
 end
 
+-- خلايا أدق (حتى 240 عمود) لوضع المربعات، تُحسب عند الحاجة فقط
+ensureHi = function()
+	local img = A.img
+	if not img then return end
+	local _, _, _, _, _, _, sw, sh = region(img)
+	local hc = math.max(20, math.min(240, math.floor(sw)))
+	local key = areaIdx .. ":" .. hc
+	if A.hi and A.hiKey == key and A.hiImg == img then return end
+	local hr = math.max(2, math.floor(hc * sh / sw + 0.5))
+	local cells = sampleCells(img, hc, hr)
+	A.hi = { cells = cells, cols = hc, rows = hr }
+	A.hiKey, A.hiImg = key, img
+end
+
+-- وضع التدرّج: كل صف مقسّم لقطع (≤ 20 نقطة لون)، كل قطعة Frame + UIGradient
+-- النتيجة: نعومة أفقية كاملة بدقة بكسل، بدون دمج 3x3 وبدون سقف 6000 مربع
+buildGradientLayer = function(layer)
+	local img = A.img
+	if not img then
+		clearLayer(layer)
+		return
+	end
+	local mySeq = refreshSeq
+	local fx, fy, fw, fh, _, _, sw, sh = region(img)
+	A.region = { fx, fy, fw, fh }
+	placeHosts()
+
+	local gc = math.max(20, math.min(GRAD_COLS, math.floor(sw)))
+	local gr
+	while true do
+		gr = math.max(2, math.floor(gc * sh / sw + 0.5))
+		if math.ceil(gc / GRAD_SEG) * gr <= GRAD_MAX or gc <= 40 then break end
+		gc = gc - 4
+	end
+
+	local key = ("%d:%d:%d"):format(areaIdx, gc, gr)
+	if not (A.grad and A.grad.key == key and A.grad.img == img) then
+		A.grad = { key = key, img = img, cells = sampleCells(img, gc, gr) }
+	end
+	if mySeq ~= refreshSeq or not alive then return end
+	local cells = A.grad.cells
+
+	clearLayer(layer)
+	local tok = layerTok[layer]
+	local seg = GRAD_SEG
+	local pieces = math.ceil(gc / seg)
+	local count = 0
+	for gy = 0, gr - 1 do
+		local line = cells[gy]
+		for p = 0, pieces - 1 do
+			local x0 = p * seg
+			local x1 = math.min(gc - 1, x0 + seg - 1)
+			local n = x1 - x0 + 1
+			local f = new("Frame")
+			f.BorderSizePixel = 0
+			f.Position = UDim2.new(x0 / gc, 0, gy / gr, 0)
+			f.Size = UDim2.new(n / gc, 1, 1 / gr, 1)
+			if n == 1 then
+				local c = line[x0]
+				f.BackgroundColor3 = Color3.new(c[1] / 255, c[2] / 255, c[3] / 255)
+			else
+				f.BackgroundColor3 = Color3.new(1, 1, 1)
+				local kps = {}
+				for j = 0, n - 1 do
+					local c = line[x0 + j]
+					local t
+					if j == 0 then t = 0 elseif j == n - 1 then t = 1 else t = (j + 0.5) / n end
+					kps[#kps + 1] = ColorSequenceKeypoint.new(t, Color3.new(c[1] / 255, c[2] / 255, c[3] / 255))
+				end
+				local g = new("UIGradient")
+				g.Color = ColorSequence.new(kps)
+				g.Parent = f
+			end
+			f.Parent = layer
+			count = count + 1
+		end
+		if gy % 6 == 0 then
+			task.wait()
+			if layerTok[layer] ~= tok or not alive then return end
+		end
+	end
+	A.gradInfo = ("%dx%d"):format(gc, gr)
+	A.trueInfo = ("gradient %dx%d pieces=%d"):format(gc, gr, count)
+end
+
 local function medianCut(px, k)
 	local boxes = { px }
 	while #boxes < k do
@@ -1233,17 +1335,6 @@ local function analyze()
 	local rows = math.max(2, math.floor(cols * sh / sw + 0.5))
 	local cells = sampleCells(img, cols, rows)
 
-	-- إن لم تظهر الصورة الأصلية: خلايا أدق (حتى 240) لوضع المربعات فقط
-	local hi = nil
-	if not hasAsset then
-		local hc = math.min(240, math.floor(sw))
-		if hc > cols then
-			local hr = math.max(2, math.floor(hc * sh / sw + 0.5))
-			hi = { cells = sampleCells(img, hc, hr), cols = hc, rows = hr }
-		end
-	end
-	A.hi = hi
-
 	local px = {}
 	local thr = 232
 	for gy = 0, rows - 1 do
@@ -1257,7 +1348,7 @@ local function analyze()
 		end
 	end
 	if #px < 6 then
-		-- الصورة فاتحة جداً: نحتفظ بالخلايا حتى يظهر العرض (صورة/مربعات) رغم ذلك
+		-- الصورة فاتحة جداً: نحتفظ بالخلايا حتى يظهر العرض رغم ذلك
 		A.cols, A.rows, A.cells = cols, rows, cells
 		A.region = { fx, fy, fw, fh }
 		A.label, A.pal, A.steps, A.edge, A.zoneCells = nil, nil, nil, nil, nil
@@ -1626,28 +1717,13 @@ runAnalysis = function()
 			repaintAll()
 			if not okA then
 				log(tr("لا يوجد شيء للرسم (الصورة فاتحة جداً). جرّب إيقاف «تجاهل الأبيض». الصورة نفسها معروضة.",
-					"Nothing to draw (the image is very light). Try turning Skip white OFF. The image itself is shown."))
+					"Nothing to draw (the image is very light). Try turning Skip white OFF. The image itself is shown.")
+					.. modeInfo())
 				return
 			end
 			local viewNames = (lang == "ar") and { "صورة", "خطوة", "حدود" } or { "IMAGE", "STEP", "EDGES" }
-			local extra = ""
-			if hasAsset then
-				local size = tostring(cache.assetW or "?") .. "x" .. tostring(cache.assetH or "?")
-				extra = tr(" | صورة أصلية " .. size, " | real image " .. size)
-				if cache.unverified then
-					extra = extra .. tr(" (غير مؤكَّدة، إن ظهرت فارغة اضغط «النوع»)",
-						" (unverified, if blank press Mode)")
-				end
-			elseif cache.forceBlocks then
-				extra = tr(" | وضع المربعات (يدوي). اضغط «النوع» للعودة للصورة الحقيقية.",
-					" | Blocks mode (manual). Press Mode to go back to the real image.")
-			else
-				extra = tr(" | منفّذك لم يعرض الصورة نفسها (" .. tostring(cache.assetWhy or "?") .. ")، فتُعرض بمربعات بألوانها الحقيقية.",
-					" | Your executor did not show the image itself (" .. tostring(cache.assetWhy or "?") .. "), so it is shown as true-color blocks.")
-			end
-			log(string.format(tr("جاهز: %d خطوة | شبكة %dx%d | العرض الحالي: %s. زر «العرض» يبدّل بين صورة/خطوة/حدود، و«عرض الصورة» يرجعك للصورة.",
-				"Ready: %d steps | grid %dx%d | current view: %s. The View button cycles image/step/edges; 'Show image' returns to the image."),
-				#A.steps, A.cols, A.rows, viewNames[view]) .. extra)
+			log(string.format(tr("جاهز: %d خطوة | شبكة %dx%d | العرض: %s", "Ready: %d steps | grid %dx%d | view: %s"),
+				#A.steps, A.cols, A.rows, viewNames[view]) .. modeInfo())
 		end)
 		busy = false
 		if not ok then error(err, 0) end
@@ -1659,11 +1735,9 @@ runAnalysis = function()
 end
 
 --=========================================================
--- 10) تحميل + ضبط تلقائي
+-- 10) تحميل + أنواع العرض + ضبط تلقائي
 --=========================================================
--- (cache معرّف في قسم الحالة بالأعلى)
-
--- حجم صورة التحليل المطلوب حسب الدقة (200 على الأقل)
+-- حجم صورة التحليل المطلوب حسب الدقة (240 على الأقل)
 local function wantSize()
 	return math.clamp(math.ceil(detail), 240, 480)
 end
@@ -1676,9 +1750,234 @@ local function pngSize(data)
 	return nil, nil
 end
 
--- نسخة العرض: تكتب ملفاً + getcustomasset، ثم تتأكد أن Roblox حمّلتها فعلاً
--- v6.4: إذا فشل الفحص في كل المحاولات نعرض الصورة الحقيقية (1024) بدون تأكيد،
--- لأن كثيراً من المنفّذات تعرضها فعلاً رغم أن IsLoaded لا يصبح true.
+local function shortWhy(w)
+	w = tostring(w or "?"):gsub("\n.*", "")
+	if #w > 70 then w = string.sub(w, 1, 70) end
+	return w
+end
+
+-------------------------------------------------------------
+-- 10.1) وضع «بكسلات»: EditableImage بدون أي ملف
+-------------------------------------------------------------
+local function destroyEdit()
+	if cache.edit then pcall(function() cache.edit:Destroy() end) end
+	cache.edit, cache.editKey, cache.editW, cache.editH = nil, nil, nil, nil
+end
+
+local function clearImgLabel()
+	pcall(function() imgLabel.ImageContent = Content.none end)
+	imgLabel.Image = ""
+end
+
+local function setEditable(ei)
+	local ok = pcall(function() imgLabel.ImageContent = Content.fromObject(ei) end)
+	if ok then return true end
+	-- واجهة قديمة: EditableImage كابن لـ ImageLabel
+	return (pcall(function() ei.Parent = imgLabel end))
+end
+
+local function createEditable(w, h)
+	local ok, ei = pcall(function()
+		return game:GetService("AssetService"):CreateEditableImage({ Size = Vector2.new(w, h) })
+	end)
+	if ok and ei then return true, ei end
+	local ok2, e2 = pcall(function()
+		local e = Instance.new("EditableImage")
+		e.Size = Vector2.new(w, h)
+		return e
+	end)
+	if ok2 and e2 then return true, e2 end
+	return false, shortWhy(ei)
+end
+
+-- يكتب buffer (RGBA) في الصورة. إن لم تتوفر WritePixelsBuffer نجرّب WritePixels
+local function writeEditable(ei, w, h, data)
+	local ok, err = pcall(function()
+		ei:WritePixelsBuffer(Vector2.new(0, 0), Vector2.new(w, h), data)
+	end)
+	if ok then return true end
+	if w * h > 500000 then return false, shortWhy(err) end
+	local ok2, err2 = pcall(function()
+		local n = w * h * 4
+		local t = table.create(n)
+		for i = 0, n - 1 do
+			t[i + 1] = buffer.readu8(data, i) / 255
+			if i % 200000 == 0 then task.wait() end
+		end
+		ei:WritePixels(Vector2.new(0, 0), Vector2.new(w, h), t)
+	end)
+	if ok2 then return true end
+	return false, shortWhy(err) .. " / " .. shortWhy(err2)
+end
+
+-- يقرأ البكسل الأوسط ويقارنه بما كتبناه (إن لم تتوفر القراءة نفترض النجاح)
+local function verifyEditable(ei, tw, th, data)
+	local cx, cy = math.floor(tw / 2), math.floor(th / 2)
+	local ok, rb = pcall(function()
+		return ei:ReadPixelsBuffer(Vector2.new(cx, cy), Vector2.new(1, 1))
+	end)
+	if not ok or typeof(rb) ~= "buffer" then return true end
+	local off = (cy * tw + cx) * 4
+	for c = 0, 2 do
+		if math.abs(buffer.readu8(rb, c) - buffer.readu8(data, off + c)) > 3 then return false end
+	end
+	return true
+end
+
+local function fitSize(w, h, cap)
+	local s = math.min(cap / w, cap / h)
+	return math.max(1, math.floor(w * s + 0.5)), math.max(1, math.floor(h * s + 0.5))
+end
+
+-- صورة المصدر كـ buffer (RGB، الشفافية تُدمج على الأبيض)
+local function ensureSrc(img)
+	if cache.srcImg == img and cache.srcBuf then return cache.srcBuf end
+	local sw, sh = img.w, img.h
+	local b = buffer.create(sw * sh * 3)
+	local get = img.get
+	local floor = math.floor
+	local o = 0
+	for y = 0, sh - 1 do
+		for x = 0, sw - 1 do
+			local r, g, bl, a = get(x, y)
+			a = a or 255
+			if a < 255 then
+				local w = 255 - a
+				r = (r * a + 255 * w) / 255
+				g = (g * a + 255 * w) / 255
+				bl = (bl * a + 255 * w) / 255
+			end
+			buffer.writeu8(b, o, floor(r + 0.5))
+			buffer.writeu8(b, o + 1, floor(g + 0.5))
+			buffer.writeu8(b, o + 2, floor(bl + 0.5))
+			o = o + 3
+		end
+		if y % 24 == 0 then
+			task.wait()
+			if not alive then return nil end
+		end
+	end
+	cache.srcImg, cache.srcBuf = img, b
+	return b
+end
+
+-- تكبير bilinear إلى tw x th ثم شحذ (unsharp) بنصف قطر يتناسب مع نسبة التكبير
+local function renderUpscaled(img, tw, th, k)
+	local src = ensureSrc(img)
+	if not src then return nil end
+	local sw, sh = img.w, img.h
+	local floor = math.floor
+	local rd, wr = buffer.readu8, buffer.writeu8
+
+	local x0s, x1s, fxs = table.create(tw), table.create(tw), table.create(tw)
+	for tx = 0, tw - 1 do
+		local sx = (tx + 0.5) * sw / tw - 0.5
+		if sx < 0 then sx = 0 end
+		if sx > sw - 1 then sx = sw - 1 end
+		local x0 = floor(sx)
+		local x1 = x0 + 1
+		if x1 > sw - 1 then x1 = sw - 1 end
+		x0s[tx + 1] = x0 * 3
+		x1s[tx + 1] = x1 * 3
+		fxs[tx + 1] = sx - x0
+	end
+
+	local up = buffer.create(tw * th * 4)
+	local stride = sw * 3
+	local o = 0
+	for ty = 0, th - 1 do
+		local sy = (ty + 0.5) * sh / th - 0.5
+		if sy < 0 then sy = 0 end
+		if sy > sh - 1 then sy = sh - 1 end
+		local y0 = floor(sy)
+		local y1 = y0 + 1
+		if y1 > sh - 1 then y1 = sh - 1 end
+		local fy = sy - y0
+		local gy = 1 - fy
+		local rowA, rowB = y0 * stride, y1 * stride
+		for i = 1, tw do
+			local xa, xb, fx = x0s[i], x1s[i], fxs[i]
+			local gx = 1 - fx
+			local w00, w10, w01, w11 = gx * gy, fx * gy, gx * fy, fx * fy
+			local a0, a1, b0, b1 = rowA + xa, rowA + xb, rowB + xa, rowB + xb
+			wr(up, o, floor(rd(src, a0) * w00 + rd(src, a1) * w10 + rd(src, b0) * w01 + rd(src, b1) * w11 + 0.5))
+			wr(up, o + 1, floor(rd(src, a0 + 1) * w00 + rd(src, a1 + 1) * w10 + rd(src, b0 + 1) * w01 + rd(src, b1 + 1) * w11 + 0.5))
+			wr(up, o + 2, floor(rd(src, a0 + 2) * w00 + rd(src, a1 + 2) * w10 + rd(src, b0 + 2) * w01 + rd(src, b1 + 2) * w11 + 0.5))
+			wr(up, o + 3, 255)
+			o = o + 4
+		end
+		if ty % 6 == 0 then
+			task.wait()
+			if not alive then return nil end
+		end
+	end
+
+	if k <= 0 then return up end
+
+	local out = buffer.create(tw * th * 4)
+	local d = math.max(1, floor(tw / sw / 2 + 0.5))
+	local rowBytes = tw * 4
+	for ty = 0, th - 1 do
+		local yu = ty - d
+		if yu < 0 then yu = 0 end
+		local yd = ty + d
+		if yd > th - 1 then yd = th - 1 end
+		local base, bu, bd = ty * rowBytes, yu * rowBytes, yd * rowBytes
+		for tx = 0, tw - 1 do
+			local xl = tx - d
+			if xl < 0 then xl = 0 end
+			local xr = tx + d
+			if xr > tw - 1 then xr = tw - 1 end
+			local p = base + tx * 4
+			local pu, pd, pl, pr = bu + tx * 4, bd + tx * 4, base + xl * 4, base + xr * 4
+			for c = 0, 2 do
+				local v = rd(up, p + c)
+				local n = v + k * (4 * v - rd(up, pu + c) - rd(up, pd + c) - rd(up, pl + c) - rd(up, pr + c))
+				if n < 0 then n = 0 elseif n > 255 then n = 255 end
+				wr(out, p + c, floor(n + 0.5))
+			end
+			wr(out, p + 3, 255)
+		end
+		if ty % 6 == 0 then
+			task.wait()
+			if not alive then return nil end
+		end
+	end
+	return out
+end
+
+-- يبني EditableImage ويخزّنها في cache.edit (لا يعرضها)
+local function buildEditable()
+	local img = cache.img
+	if not img then return false, "no image" end
+	local key = tostring(cache.imgId) .. ":" .. tostring(sharpIdx)
+	if cache.edit and cache.editKey == key then return true end
+	destroyEdit()
+	if not (type(buffer) == "table" and buffer.create) then return false, "no buffer library" end
+	local k = SHARP_K[sharpIdx]
+	local lastWhy = "?"
+	for _, cap in ipairs({ 1024, 512 }) do
+		local tw, th = fitSize(img.w, img.h, cap)
+		log(tr("جارٍ رسم الصورة بالبكسلات (" .. tw .. "x" .. th .. ")... قد يأخذ بضع ثوانٍ",
+			"Drawing the image pixel by pixel (" .. tw .. "x" .. th .. ")... may take a few seconds"))
+		local data = renderUpscaled(img, tw, th, k)
+		if not data then return false, "cancelled" end
+		local okE, ei = createEditable(tw, th)
+		if not okE then return false, "EditableImage: " .. tostring(ei) end
+		local okW, errW = writeEditable(ei, tw, th, data)
+		if okW and verifyEditable(ei, tw, th, data) then
+			cache.edit, cache.editKey, cache.editW, cache.editH = ei, key, tw, th
+			return true
+		end
+		pcall(function() ei:Destroy() end)
+		lastWhy = okW and "readback mismatch" or ("write: " .. tostring(errW))
+	end
+	return false, lastWhy
+end
+
+-------------------------------------------------------------
+-- 10.2) وضع «ملف»: نسخة العرض عبر writefile + getcustomasset (يدوي)
+-------------------------------------------------------------
 local function prepareDisplayAsset(url, body)
 	if not (writefile and gca) then
 		cache.assetWhy = tr("لا يوجد writefile/getcustomasset", "no writefile/getcustomasset")
@@ -1728,6 +2027,116 @@ local function prepareDisplayAsset(url, body)
 	cache.assetWhy = why
 end
 
+-------------------------------------------------------------
+-- 10.3) اختيار نوع العرض
+-------------------------------------------------------------
+-- يفعّل النوع رقم idx. يعيد true أو false + السبب. (قد ينتظر)
+local function applyMode(idx)
+	local m = MODES[idx]
+	if m == "edit" then
+		local ok, why = buildEditable()
+		if not ok then return false, why end
+		clearImgLabel()
+		if not setEditable(cache.edit) then return false, "could not assign EditableImage" end
+		hasAsset = true
+	elseif m == "file" then
+		if not cache.asset then prepareDisplayAsset(cache.url, cache.body) end
+		if not cache.asset then return false, shortWhy(cache.assetWhy) end
+		clearImgLabel()
+		imgLabel.Image = cache.asset
+		hasAsset = true
+	else
+		clearImgLabel()
+		hasAsset = false
+	end
+	modeIdx = idx
+	return true
+end
+
+-- forceIdx: نوع طلبه المستخدم الآن. بدونه: الوضع اليدوي الحالي أو السلسلة التلقائية
+local function chooseDisplay(forceIdx)
+	modeWhy = nil
+	if forceIdx or modeManual then
+		local idx = forceIdx or modeIdx
+		local ok, why = applyMode(idx)
+		if ok then return end
+		modeWhy = (lang == "ar" and MODE_NAME_AR or MODE_NAME_EN)[MODES[idx]] .. ": " .. shortWhy(why)
+		applyMode(2)
+		return
+	end
+	local ok, why = applyMode(1)
+	if ok then return end
+	modeWhy = (lang == "ar" and MODE_NAME_AR or MODE_NAME_EN)[MODES[1]] .. ": " .. shortWhy(why)
+	applyMode(2)
+end
+
+modeInfo = function()
+	local m = MODES[modeIdx]
+	local ar = (lang == "ar")
+	local s = (ar and " | النوع: " or " | Mode: ") .. (ar and MODE_LONG_AR[m] or MODE_LONG_EN[m])
+	if m == "edit" and cache.editW then s = s .. " " .. cache.editW .. "x" .. cache.editH end
+	if m == "grad" and A.gradInfo then s = s .. " " .. A.gradInfo end
+	if m == "file" then
+		s = s .. " " .. tostring(cache.assetW or "?") .. "x" .. tostring(cache.assetH or "?")
+		if cache.unverified then s = s .. tr(" (غير مؤكَّدة)", " (unverified)") end
+	end
+	if modeWhy then s = s .. tr(" | تعذّر: ", " | failed: ") .. modeWhy end
+	return s
+end
+
+-- تبديل يدوي لنوع العرض (زر «النوع»)
+local function switchTo(idx)
+	if busy then
+		log(tr("انتظر حتى ينتهي التحميل أو التحليل.", "Wait for loading/analysis to finish."))
+		return
+	end
+	modeManual = true
+	if not cache.img then
+		modeIdx = idx
+		repaintAll()
+		log(tr("سيُطبَّق هذا النوع عند التحميل.", "This mode will apply on load.") .. modeInfo())
+		return
+	end
+	busy = true
+	spawnSafe(function()
+		local ok, err = pcall(function()
+			chooseDisplay(idx)
+			applyView()
+			repaintAll()
+			refreshLayers()
+			repaintAll()
+			log(tr("تم تغيير النوع", "Mode changed") .. modeInfo())
+		end)
+		busy = false
+		if not ok then error(err, 0) end
+	end)
+end
+
+-- إعادة تطبيق النوع الحالي (مثلاً بعد تغيير الحدّة)
+local function reapplyDisplay()
+	if busy then
+		log(tr("انتظر حتى ينتهي التحميل أو التحليل.", "Wait for loading/analysis to finish."))
+		return
+	end
+	if not cache.img then return end
+	busy = true
+	spawnSafe(function()
+		local ok, err = pcall(function()
+			chooseDisplay(nil)
+			applyView()
+			repaintAll()
+			refreshLayers()
+			repaintAll()
+			log(tr("تم تحديث الصورة", "Image updated") .. modeInfo())
+		end)
+		busy = false
+		if not ok then error(err, 0) end
+	end)
+end
+
+-------------------------------------------------------------
+-- 10.4) التحميل
+-------------------------------------------------------------
 local function doLoad()
 	if busy then
 		log(tr("ما زال يعمل... انتظر ثم اضغط تحميل مرة ثانية.", "Still working... wait, then press LOAD again."))
@@ -1755,23 +2164,19 @@ local function doLoad()
 					return
 				end
 				local same = (cache.url == url)
-				local keepAsset = same and cache.asset or nil
-				local keepLast = same and cache.lastAsset or nil
 				if not same then
-					cache.forceBlocks = false
-					cache.bigAsset = nil
-					cache.unverified = nil
+					-- صورة جديدة: نمسح كل ما يخص القديمة
+					destroyEdit()
+					cache.asset, cache.lastAsset, cache.bigAsset = nil, nil, nil
+					cache.unverified, cache.assetWhy = nil, nil
 				end
+				cache.imgId = cache.imgId + 1
+				cache.srcImg, cache.srcBuf = nil, nil
 				cache.url, cache.img, cache.body, cache.want = url, img, body, want
-				cache.asset, cache.lastAsset = keepAsset, keepLast
 			end
 			A.img = img
 			view = DEFAULT_VIEW             -- دائماً نبدأ بعرض الصورة
-			if not cache.asset then
-				prepareDisplayAsset(url, body)
-			end
-			hasAsset = (cache.asset and not cache.forceBlocks) and true or false
-			imgLabel.Image = cache.asset or ""
+			chooseDisplay(nil)              -- بكسلات ← تدرّج (أو النوع اليدوي)
 			if not hasAsset then clearLayer(maskHost) end
 			applyView()
 			repaintAll()
@@ -2062,7 +2467,7 @@ log = function(m)
 	print("[DMP] " .. m)
 	if statusLbl then
 		-- قصّ آمن للنص العربي: لا نقطع في منتصف حرف UTF-8 (كان يظهر الرمز �)
-		local n = 460
+		local n = 600
 		if #m > n then
 			while n > 0 do
 				local b = string.byte(m, n + 1)
@@ -2090,7 +2495,7 @@ r2.btn("+", function()
 	repaintAll()
 end)
 
--- حدّة صورة العرض + نوع العرض (حقيقية / مربعات)
+-- حدّة الصورة + نوع العرض (بكسلات / تدرّج / مربعات / ملف)
 local r2s = makeRow({ 1.3, 1 })
 r2s.btn(function()
 	local names = (lang == "ar") and { "عادية", "قوية", "بدون" } or { "normal", "strong", "off" }
@@ -2101,39 +2506,17 @@ end, function()
 		return
 	end
 	sharpIdx = sharpIdx % #SHARP + 1
-	cache.asset, cache.lastAsset, cache.bigAsset = nil, nil, nil     -- صورة عرض جديدة
+	destroyEdit()                                                    -- بكسلات جديدة بالحدّة الجديدة
+	cache.asset, cache.lastAsset, cache.bigAsset = nil, nil, nil     -- ملف جديد (وضع الملف)
 	cache.unverified = nil
 	repaintAll()
-	if cache.url then doLoad() end
+	reapplyDisplay()
 end, Color3.fromRGB(60, 90, 120))
 r2s.btn(function()
-	return tr("النوع: ", "Mode: ") .. (hasAsset and tr("حقيقية", "real") or tr("مربعات", "blocks"))
+	local names = (lang == "ar") and MODE_NAME_AR or MODE_NAME_EN
+	return tr("النوع: ", "Mode: ") .. names[MODES[modeIdx]]
 end, function()
-	if busy then
-		log(tr("انتظر حتى ينتهي التحميل أو التحليل.", "Wait for loading/analysis to finish."))
-		return
-	end
-	if hasAsset then
-		cache.forceBlocks = true
-		hasAsset = false
-	else
-		local a = cache.asset or cache.bigAsset or cache.lastAsset
-		if not a then
-			log(tr("لا توجد صورة عرض بعد، اضغط تحميل.", "No display image yet, press LOAD."))
-			return
-		end
-		cache.forceBlocks = false
-		cache.asset = a
-		hasAsset = true
-		imgLabel.Image = a
-	end
-	repaintAll()
-	if A.img then
-		runAnalysis()
-	else
-		refreshLayers()
-		repaintAll()
-	end
+	switchTo(modeIdx % #MODES + 1)
 end, Color3.fromRGB(100, 70, 150))
 
 -- الحجم + ضبط تلقائي
@@ -2169,14 +2552,6 @@ local function setView(v)
 	view = v
 	repaintAll()                        -- اسم الزر يتغير فوراً
 	spawnSafe(function()
-		-- العودة لعرض الصورة: إن كانت الصورة فشلت سابقاً جرّب مرة ثانية
-		if view == 1 and not hasAsset and cache.lastAsset and not cache.forceBlocks then
-			if probeImage(cache.lastAsset, 2) then
-				cache.asset = cache.lastAsset
-				hasAsset = true
-				imgLabel.Image = cache.asset
-			end
-		end
 		refreshLayers()
 		repaintAll()
 	end)
@@ -2333,5 +2708,5 @@ applyView()
 refreshStep()
 repaintAll()
 
-print(("[DMP] Draw Helper v%s ready | local only (no game remotes/modules touched) | asset=%s"):format(
-	VERSION, tostring(writefile ~= nil and gca ~= nil)))
+print(("[DMP] Draw Helper v%s ready | local only (no game remotes/modules touched) | file-mode=%s | editable=%s"):format(
+	VERSION, tostring(writefile ~= nil and gca ~= nil), tostring(type(buffer) == "table")))
