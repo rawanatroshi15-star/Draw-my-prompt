@@ -1,6 +1,12 @@
 --[[=========================================================
-  DMP Draw Helper v6.2  |  Trace overlay (LOCAL ONLY)
+  DMP Draw Helper v6.3  |  R_kurd99  |  Trace overlay (LOCAL ONLY)
   مساعد رسم: لا يرسم ولا يتدخل في اللعبة إطلاقاً.
+
+  v6.3 (وضوح الصورة):
+   - صورة العرض تُكبَّر على الخادم حتى 1024px مع زيادة حدّة (بدل أن
+     يكبّرها Roblox فتظهر مغوشة)، مع زر «حدّة الصورة».
+   - انتظار أطول قبل النزول إلى حجم أصغر (كان 4 ثوانٍ فقط).
+   - وضع المربعات (إن لم يعرض المنفّذ الصورة) صار بدقة أعلى.
 
   v6.2 (مقارنة بـ v6.1):
    1) عرض «صورة»: يتأكد الآن أن Roblox حمّل الصورة فعلاً
@@ -21,7 +27,7 @@
   يقرأه من اللعبة هو أحجام عناصر الواجهة (زر الضبط التلقائي فقط).
 =========================================================]]
 
-local VERSION = "6.2"
+local VERSION = "6.3"
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local ContentProvider = game:GetService("ContentProvider")
@@ -69,6 +75,8 @@ local function tr(ar, en) if lang == "ar" then return ar end return en end
 --=========================================================
 local locked, shown = true, true
 local opacity = 0.45
+local SHARP = { 1, 2, 0 }            -- حدّة صورة العرض: عادية / قوية / بدون
+local sharpIdx = 1
 local view = 1                      -- 1 صورة | 2 خطوة | 3 حدود
 local GRIDS = { 0, 3, 4, 6, 8 }
 local gridIdx = 1
@@ -495,19 +503,31 @@ local pngLooksOk, decodePNG = DEC.pngLooksOk, DEC.decodePNG
 --=========================================================
 -- 4) تحميل الصورة (عبر wsrv.nl لتحويلها إلى PNG) + ملف للعرض
 --=========================================================
-local function fetchPNG(url, w, h, allowRaw)
+local function fetchPNG(url, w, h, forDisplay)
 	local e = urlEncode(url)
-	local list = {
-		("https://wsrv.nl/?url=%s&output=png&w=%d&h=%d&fit=inside&we"):format(e, w, h),
-		("https://images.weserv.nl/?url=%s&output=png&w=%d&h=%d&fit=inside&we"):format(e, w, h),
-	}
+	local base = "?url=%s&output=png&w=%d&h=%d&fit=inside"
+	local list
+	if forDisplay then
+		-- بدون we: الصورة الصغيرة تُكبَّر على الخادم (أنظف من تكبير Roblox)
+		local q = base:format(e, w, h)
+		local sh = SHARP[sharpIdx]
+		local extra = (sh > 0) and ("&sharp=" .. sh) or ""
+		list = {
+			"https://wsrv.nl/" .. q .. extra,
+			"https://images.weserv.nl/" .. q .. extra,
+			"https://wsrv.nl/" .. q,
+		}
+	else
+		local q = base:format(e, w, h) .. "&we"
+		list = { "https://wsrv.nl/" .. q, "https://images.weserv.nl/" .. q }
+	end
 	for _, u in ipairs(list) do
 		task.wait(0.05)
 		local body = httpBody(u)
 		if body and pngLooksOk(body) then return body end
 	end
 	-- للعرض فقط: الرابط الأصلي إذا كان PNG وحجمه معقول
-	if allowRaw then
+	if forDisplay then
 		task.wait(0.05)
 		local raw = httpBody(url)
 		if raw and #raw <= 3500000 and pngLooksOk(raw) then return raw end
@@ -861,8 +881,9 @@ end
 -- الألوان الأصلية بمربعات (عندما لا يعرض المنفّذ الصورة نفسها)
 -- دمج خلايا (f x f) عند الحاجة حتى لا تُقصّ الصورة من الأسفل
 local function coarsen(f)
-	if f == 1 then return A.cells, A.cols, A.rows end
-	local src, cols, rows = A.cells, A.cols, A.rows
+	local base = A.hi or A              -- A.hi: خلايا أدق لوضع المربعات
+	if f == 1 then return base.cells, base.cols, base.rows end
+	local src, cols, rows = base.cells, base.cols, base.rows
 	local c2, r2 = math.ceil(cols / f), math.ceil(rows / f)
 	local out = {}
 	for gy = 0, r2 - 1 do
@@ -1199,6 +1220,17 @@ local function analyze()
 	cols = math.min(cols, math.max(20, math.floor(sw)))
 	local rows = math.max(2, math.floor(cols * sh / sw + 0.5))
 	local cells = sampleCells(img, cols, rows)
+
+	-- إن لم تظهر الصورة الأصلية: خلايا أدق (حتى 240) لوضع المربعات فقط
+	local hi = nil
+	if not hasAsset then
+		local hc = math.min(240, math.floor(sw))
+		if hc > cols then
+			local hr = math.max(2, math.floor(hc * sh / sw + 0.5))
+			hi = { cells = sampleCells(img, hc, hr), cols = hc, rows = hr }
+		end
+	end
+	A.hi = hi
 
 	local px = {}
 	local thr = 232
@@ -1587,7 +1619,10 @@ runAnalysis = function()
 			end
 			local viewNames = (lang == "ar") and { "صورة", "خطوة", "حدود" } or { "IMAGE", "STEP", "EDGES" }
 			local extra = ""
-			if not hasAsset then
+			if hasAsset then
+				local size = tostring(cache.assetW or "?") .. "x" .. tostring(cache.assetH or "?")
+				extra = tr(" | صورة أصلية " .. size, " | real image " .. size)
+			else
 				extra = tr(" | منفّذك لم يعرض الصورة نفسها (" .. tostring(cache.assetWhy or "?") .. ")، فتُعرض بمربعات بألوانها الحقيقية.",
 					" | Your executor did not show the image itself (" .. tostring(cache.assetWhy or "?") .. "), so it is shown as true-color blocks.")
 			end
@@ -1611,7 +1646,15 @@ end
 
 -- حجم صورة التحليل المطلوب حسب الدقة (200 على الأقل)
 local function wantSize()
-	return math.clamp(math.ceil(detail), 200, 480)
+	return math.clamp(math.ceil(detail), 240, 480)
+end
+
+-- أبعاد PNG من ترويسة IHDR
+local function pngSize(data)
+	local okW, w = pcall(string.unpack, ">I4", data, 17)
+	local okH, h = pcall(string.unpack, ">I4", data, 21)
+	if okW and okH then return w, h end
+	return nil, nil
 end
 
 -- نسخة العرض: تكتب ملفاً + getcustomasset، ثم تتأكد أن Roblox حمّلتها فعلاً
@@ -1622,16 +1665,19 @@ local function prepareDisplayAsset(url, body)
 	end
 	log(tr("جارٍ تجهيز صورة العرض...", "Preparing the display image..."))
 	local why = "?"
-	local sizes = { 1024, 512, 256 }
-	for i, s in ipairs(sizes) do
+	-- { الحجم, أقصى انتظار بالثواني }: الصورة الكبيرة تحتاج وقتاً على الهاتف
+	local tries = { { 1024, 12 }, { 768, 9 }, { 512, 6 }, { 256, 4 } }
+	for i, item in ipairs(tries) do
+		local s, limit = item[1], item[2]
 		local data = fetchPNG(url, s, s, true)
-		if not data and i == #sizes then data = body end
+		if not data and i == #tries then data = body end
 		if data then
 			local asset = writeAsset(data)
 			if asset then
 				cache.lastAsset = asset
+				cache.assetW, cache.assetH = pngSize(data)
 				log(tr("جارٍ التحقق من ظهور الصورة (" .. s .. "px)...", "Checking that the image displays (" .. s .. "px)..."))
-				if probeImage(asset, 4) then
+				if probeImage(asset, limit) then
 					cache.asset = asset
 					cache.assetWhy = nil
 					return
@@ -1993,6 +2039,22 @@ r2.btn("+", function()
 	applyView()
 	repaintAll()
 end)
+
+-- حدّة صورة العرض
+local r2s = makeRow({ 1 })
+r2s.btn(function()
+	local names = (lang == "ar") and { "عادية", "قوية", "بدون" } or { "normal", "strong", "off" }
+	return tr("حدّة الصورة: ", "Sharpness: ") .. names[sharpIdx]
+end, function()
+	if busy then
+		log(tr("انتظر حتى ينتهي التحميل أو التحليل.", "Wait for loading/analysis to finish."))
+		return
+	end
+	sharpIdx = sharpIdx % #SHARP + 1
+	cache.asset, cache.lastAsset = nil, nil     -- صورة عرض جديدة
+	repaintAll()
+	if cache.url then doLoad() end
+end, Color3.fromRGB(60, 90, 120))
 
 -- الحجم + ضبط تلقائي
 local r3 = makeRow({ 1, 1.6, 1 })
