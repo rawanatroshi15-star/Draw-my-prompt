@@ -1,32 +1,31 @@
 --[[=========================================================
-  DMP Draw Helper v6.5  |  R_kurd99  |  Trace overlay (LOCAL ONLY)
-  مساعد رسم: لا يرسم ولا يتدخل في اللعبة إطلاقاً.
+  DMP Draw Helper v7.0 (Trace + Magic Brush) | R_kurd99
+  v6.5 كما هو كاملاً (طبقة تتبّع محلية فوق اللوحة) + الفرشاة
+  السحرية مدمجة داخل نفس السكربت وليس سكربت آخر:
 
-  v6.5 (حل جذري لمشكلة الصورة الفارغة / المغوّشة):
-   المشكلة: وضع «حقيقية» يعتمد على writefile + getcustomasset وكثير من
-   المنفّذات (أو Roblox) ما يحمّل الصور من الملفات فتطلع فارغة، ووضع
-   المربعات سقفه 6000 مربع فيدمج 3x3 خلايا وتنزل الدقة إلى ~56x100.
+  الجديد v7.0 (زران فقط في أسفل اللوحة):
+   ✏️ [الخطوط] : مرّر فرشاة اللعبة على/قرب أي خط في الصورة ->
+                 السكربت يعمل سناب (مغناطيس) لأقرب خط ويتبعه
+                 ويرسمه تلقائياً (يمكنك مجرد النقر على الخط).
+   🎨 [الألوان]: مرّر الفرشاة على منطقة -> تتلون بالألوان
+                 الصحيحة من الصورة. ضغطة سريعة بدون سحب ->
+                 تعبئة تلقائية للمنطقة المتشابهة (مثل الدلو).
 
-   الحل: بدائل متتالية تلقائياً بهذا الترتيب:
-   1) بكسلات مباشرة (EditableImage): يرسم البكسلات في الذاكرة بدون أي
-      ملف، مع تكبير بالنعومة (bilinear) وشحذ (sharpen) حتى 1024px.
-   2) تدرّجات ناعمة (UIGradient): كل صف مقسّم لقطع، كل قطعة تدرّج بدقة
-      بكسل كاملة (حتى ~200 عمود) بدون دمج 3x3.
-   3) المربعات القديمة + الملف القديم: خيارات يدوية بزر «النوع».
-
-   زر «النوع» يبدّل: بكسلات ← تدرّج ← مربعات ← ملف.
-   إذا فشل الوضع التلقائي الأول تظهر في الحالة سبب الفشل.
-
-  لا يستخدم أي Remote ولا Module من اللعبة. الشيء الوحيد الذي
-  يقرأه من اللعبة هو أحجام عناصر الواجهة (زر الضبط التلقائي فقط).
+   التعلّم التلقائي: أول خط ترسمه يدوياً بعد تشغيل السكربت
+   يلتقط منه تنسيق الخط الحقيقي (codec.Pack / DraftDrawing)
+   ثم تُرسل الخطوط عبر ريموت اللعبة نفسها - بلا تخمين للبنية.
+   باقي السكربت (العرض/التحليل) محلي 100% كما كان: لا يُستخدم
+   أي Remote إلا عند تشغيل أحد زري الفرشاة أثناء الرسم.
 =========================================================]]
 
-local VERSION = "6.5"
+local VERSION = "7.0"
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local ContentProvider = game:GetService("ContentProvider")
 local LP = Players.LocalPlayer
 local new = Instance.new
+local RS = game:GetService("RunService")
+local RepStorage = game:GetService("ReplicatedStorage")
 
 -- منع التشغيل المزدوج
 local env = (typeof(getgenv) == "function" and getgenv()) or _G
@@ -118,6 +117,9 @@ local log, refreshLayers, refreshStep, runAnalysis, autoFit, applyOverlay, apply
 local updateBrushRef, buildGrid, gotoStep, buildPalette
 local statusLbl, stepLbl, stepSwatch, brushCircle, paletteFrame, stepCountLbl, urlBox
 local buildGradientLayer, ensureHi, modeInfo
+local buildMagicMaps, setMagicMode
+local Magic, Tpl, oldPack = nil, { got = false }, nil
+local codecMod, codecTbl, draftEvent, packHooked = nil, nil, nil, false
 
 --=========================================================
 -- 2) أدوات عامة
@@ -623,6 +625,9 @@ local function kill()
 	if delfile then
 		for _, n in ipairs(written) do pcall(delfile, n) end
 	end
+	if codecMod and codecTbl and oldPack then
+		pcall(function() codecTbl.Pack = oldPack end)
+	end
 	if env.DMP_HELPER_KILL == kill then env.DMP_HELPER_KILL = nil end
 	print("[DMP] Draw Helper closed")
 end
@@ -1124,10 +1129,10 @@ local function sampleCells(img, cols, rows)
 				local py = math.clamp(math.floor(sy0 + (gy + (jy - 0.5) / ns) * sh / rows), 0, maxY)
 				for jx = 1, ns do
 					local px = math.clamp(math.floor(sx0 + (gx + (jx - 0.5) / ns) * sw / cols), 0, maxX)
-					local r, g, b, a = img.get(px, py)
+					local rr, g, b, a = img.get(px, py)
 					a = a or 255
 					local w = 255 - a
-					sr = sr + (r * a + 255 * w) / 255
+					sr = sr + (rr * a + 255 * w) / 255
 					sg = sg + (g * a + 255 * w) / 255
 					sb = sb + (b * a + 255 * w) / 255
 					cnt = cnt + 1
@@ -1710,6 +1715,7 @@ runAnalysis = function()
 		local ok, err = pcall(function()
 			log(tr("جارٍ تحليل الألوان وترتيب الخطوات...", "Analyzing colors and ordering steps..."))
 			local okA = analyze()
+			buildMagicMaps()
 			curStep = 1
 			buildPalette()
 			refreshLayers()
@@ -2256,7 +2262,7 @@ local titleLbl = new("TextLabel")
 titleLbl.Size = UDim2.new(1, -130, 1, 0)
 titleLbl.Position = UDim2.new(0, 8, 0, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "DMP Trace v" .. VERSION
+titleLbl.Text = "DMP Magic v" .. VERSION
 titleLbl.TextColor3 = Color3.fromRGB(235, 235, 245)
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 13
@@ -2466,7 +2472,7 @@ log = function(m)
 	m = tostring(m)
 	print("[DMP] " .. m)
 	if statusLbl then
-		-- قصّ آمن للنص العربي: لا نقطع في منتصف حرف UTF-8 (كان يظهر الرمز �)
+		-- قصّ آمن للنص العربي: لا نقطع في منتصف حرف UTF-8 (كان يظهر الرمز )
 		local n = 600
 		if #m > n then
 			while n > 0 do
@@ -2478,8 +2484,11 @@ log = function(m)
 		pcall(function() statusLbl.Text = m end)
 	end
 end
-log(tr("1) الصق الرابط 2) تحميل 3) ضبط تلقائي أو افتح 🔓 واسحب الإطار فوق اللوحة 4) اقفل 🔒 وارسم بيدك. الدقة (الخانة بجانب تحميل) حتى " .. MAX_DETAIL,
-	"1) Paste the link 2) LOAD 3) Auto-fit, or unlock 🔓 and drag the frame over the canvas 4) Lock 🔒 and draw by hand. Detail (box next to LOAD) up to " .. MAX_DETAIL))
+log(tr("1) الصق الرابط 2) تحميل 3) ضبط تلقائي أو افتح 🔓 واسحب الإطار فوق اللوحة 4) اقفل 🔒 وارسم بيدك. الدقة (الخانة بجانب تحميل) حتى " .. MAX_DETAIL
+	.. tr(" | الفرشاة السحرية بالأسفل: ✏️ الخطوط و 🎨 الألوان (ارسم خطاً يدوياً واحداً أولاً ليتعلم التنسيق).",
+		" | Magic brush at the bottom: ✏️ LINES and 🎨 COLORS (draw ONE manual stroke first to teach the format)."),
+	"1) Paste the link 2) LOAD 3) Auto-fit, or unlock 🔓 and drag the frame over the canvas 4) Lock 🔒 and draw by hand. Detail (box next to LOAD) up to " .. MAX_DETAIL
+	.. " | Magic brush at the bottom: ✏️ LINES and 🎨 COLORS (draw ONE manual stroke first to teach the format)."))
 
 -- الشفافية
 local r2 = makeRow({ 1, 2, 1 })
@@ -2702,11 +2711,613 @@ do
 	pg.Parent = paletteFrame
 end
 
+--=========================================================
+-- 12) الفرشاة السحرية (مدموجة): LINES / COLORS
+--=========================================================
+local MAGIC_COLS = 110
+
+Magic = {
+	on = 0,           -- 0 إيقاف | 1 خطوط | 2 ألوان
+	down = false,
+	px = 0, py = 0,
+	buf = {},
+	lastCol = nil,
+	lastSend = 0,
+	vis = {},
+	visTok = 0,
+	strokes = 0,
+	asked = false,
+	mapKey = nil,
+	tc, edge, edgeTh, cols, rows = nil, nil, 0, 0, 0,
+}
+
+-- ---- كشف ريموت الرسم + الكوديك ----
+local function findPath(root, path)
+	local cur = root
+	for seg in string.gmatch(path, "[^%.]+") do
+		cur = cur and cur:FindFirstChild(seg)
+	end
+	return cur
+end
+
+for _, d in ipairs(RepStorage:GetDescendants()) do
+	if d.Name == "DraftDrawing" and d:IsA("RemoteEvent") then draftEvent = d break end
+end
+for _, p in ipairs({ "GameShared.DrawingCodec", "GalleryShared.DrawingCodec", "Shared.DrawingCodec" }) do
+	local m = findPath(RepStorage, p)
+	if m and m:IsA("ModuleScript") then
+		codecMod = m
+		local ok, res = pcall(require, m)
+		if ok and type(res) == "table" then codecTbl = res break end
+	end
+end
+if codecTbl then
+	if type(codecTbl.Pack) ~= "function" and type(codecTbl.PackDrawing) == "function" then
+		codecTbl.Pack = codecTbl.PackDrawing
+	end
+	if type(codecTbl.Width) == "number" and codecTbl.Width >= 100 and codecTbl.Width <= 4000
+		and codecTbl.Width ~= CANVAS.w then
+		CANVAS.w = codecTbl.Width
+		CANVAS.h = CANVAS.w * 516 / 720
+	end
+end
+
+-- ---- تعلّم تنسيق الخط من أول ضربة يدوية ----
+if codecTbl and type(codecTbl.Pack) == "function" then
+	oldPack = codecTbl.Pack
+	local function wrap(drawing, ...)
+		if not Tpl.got and type(drawing) == "table" then
+			local pointsKey, colorKey, sizeKey
+			for k, v in pairs(drawing) do
+				if type(v) == "table" and #v > 0 then
+					local first = v[1]
+					local isPoints = false
+					if type(first) == "table" then
+						if (first[1] ~= nil and type(first[1]) == "number" and first[2] ~= nil and type(first[2]) == "number") then
+							isPoints = true
+						end
+						if first.x ~= nil and first.y ~= nil then isPoints = true end
+					elseif typeof(first) == "Vector3" or typeof(first) == "Vector2" then
+						isPoints = true
+					end
+					if isPoints then pointsKey = k end
+				end
+			end
+			for k, v in pairs(drawing) do
+				local tv = typeof(v)
+				if tv == "Color3" then colorKey = k
+				elseif type(v) == "table" and #v == 3 and type(v[1]) == "number" and colorKey == nil then
+					colorKey = k
+				end
+				if type(v) == "number" and sizeKey == nil
+					and (string.lower(tostring(k)):find("size") or string.lower(tostring(k)):find("width")) then
+					sizeKey = k
+				end
+			end
+			if sizeKey == nil then
+				for k, v in pairs(drawing) do
+					if type(v) == "number" and v > 0 and v < 300 and sizeKey == nil then sizeKey = k end
+				end
+			end
+			if pointsKey then
+				Tpl.got = true
+				Tpl.packFn = oldPack
+				Tpl.pointsKey, Tpl.colorKey, Tpl.sizeKey = pointsKey, colorKey, sizeKey
+				Tpl.pointEntry = drawing[pointsKey][1]
+				Tpl.colorEntry = colorKey and drawing[colorKey]
+				Tpl.sizeEntry = (sizeKey and drawing[sizeKey]) or 6
+				local static = {}
+				for k, v in pairs(drawing) do
+					if k ~= pointsKey and k ~= colorKey and k ~= sizeKey then
+						static[k] = v
+					end
+				end
+				Tpl.static = static
+				print("[DMP] stroke format learned | points=" .. tostring(pointsKey)
+					.. " color=" .. tostring(colorKey) .. " size=" .. tostring(sizeKey))
+				log(tr("✓ تم تعلّم تنسيق الخط — الفرشاة السحرية جاهزة", "✓ Stroke format learned — magic brush READY"))
+			end
+		end
+		return oldPack(drawing, ...)
+	end
+	local fn = wrap
+	if typeof(newcclosure) == "function" then
+		fn = newcclosure(wrap)
+	end
+	local ok = pcall(function() codecTbl.Pack = fn end)
+	packHooked = ok
+	if not ok and typeof(hookfunction) == "function" then
+		packHooked = pcall(hookfunction, oldPack, fn)
+	end
+	if packHooked then
+		print("[DMP] codec.Pack hooked for learning")
+	else
+		print("[DMP] WARN: could not hook codec.Pack in this executor")
+	end
+end
+
+-- ---- بناء الخطوط بحسب القالب المتعلَّم ----
+local pointT = 0
+local function magicPointValue(x, y)
+	pointT = pointT + 1
+	local pe = Tpl.pointEntry
+	local tp = typeof(pe)
+	if tp == "Vector3" then return Vector3.new(x, y, 0) end
+	if tp == "Vector2" then return Vector2.new(x, y) end
+	if tp == "table" then
+		if pe.x ~= nil or pe.X ~= nil then
+			local p = {}
+			if pe.x ~= nil then p.x = x end
+			if pe.y ~= nil then p.y = y end
+			if pe.X ~= nil then p.X = x end
+			if pe.Y ~= nil then p.Y = y end
+			if pe.t ~= nil then p.t = pointT end
+			if pe.T ~= nil then p.T = pointT end
+			for k, v in pairs(pe) do
+				if k ~= "x" and k ~= "y" and k ~= "X" and k ~= "Y" and k ~= "t" and k ~= "T" then
+					p[k] = v
+				end
+			end
+			return p
+		else
+			local q = { x, y }
+			if pe[3] ~= nil then q[3] = pointT end
+			local i = 4
+			while pe[i] ~= nil and i <= 8 do
+				q[i] = pe[i]
+				i = i + 1
+			end
+			return q
+		end
+	end
+	return { x, y }
+end
+
+local function magicColorValue(r, g, b)
+	local c = Tpl.colorEntry
+	local tc = typeof(c)
+	if tc == "Color3" then
+		return Color3.fromRGB(r, g, b)
+	elseif tc == "table" then
+		if c[1] ~= nil then
+			return { r / 255, g / 255, b / 255 }
+		elseif c.r ~= nil then
+			return { r = r, g = g, b = b }
+		end
+		return { r, g, b }
+	elseif tc == "string" then
+		if c:find("^#") then
+			return string.format("#%02X%02X%02X", math.floor(r + 0.5), math.floor(g + 0.5), math.floor(b + 0.5))
+		elseif c:find("/") then
+			return string.format("%d/%d/%d", math.floor(r + 0.5), math.floor(g + 0.5), math.floor(b + 0.5))
+		else
+			return string.format("%d,%d,%d", math.floor(r + 0.5), math.floor(g + 0.5), math.floor(b + 0.5))
+		end
+	end
+	return Color3.fromRGB(r, g, b)
+end
+
+local function magicMakeStroke()
+	local s = {}
+	if Tpl.static then
+		for k, v in pairs(Tpl.static) do s[k] = v end
+	end
+	return s
+end
+
+local function magicSend(points, col, size)
+	if #points < 1 then return end
+	if not (Tpl.got and Tpl.packFn) then
+		if not Magic.asked then
+			Magic.asked = true
+			log(tr("ارسم خطاً واحداً يدوياً أولاً حتى أتعلم تنسيق الخطوط!", "Draw ONE manual stroke first so I learn the stroke format!"))
+		end
+		return
+	end
+	if not draftEvent then return end
+	local pts = {}
+	for i = 1, #points do
+		local p = points[i]
+		pts[i] = magicPointValue(p[1], p[2])
+	end
+	local cv = col and magicColorValue(col[1], col[2], col[3]) or nil
+	local s = magicMakeStroke()
+	if Tpl.pointsKey then s[Tpl.pointsKey] = pts end
+	if Tpl.colorKey and cv then s[Tpl.colorKey] = cv end
+	if Tpl.sizeKey then s[Tpl.sizeKey] = size end
+	local okP, packed = pcall(Tpl.packFn, s)
+	if okP then
+		pcall(function() draftEvent:FireServer("draft", 2, packed) end)
+	end
+end
+
+-- ---- خريطة الفرشاة (ألوان حقيقية + حدود) من نفس الصورة ----
+buildMagicMaps = function()
+	local img = A.img
+	if not img then
+		Magic.tc, Magic.edge, Magic.mapKey = nil, nil, nil
+		return
+	end
+	local fx, fy, fw, fh = region(img)
+	local cols = MAGIC_COLS
+	local rows = math.max(2, math.floor(cols * CANVAS.h / CANVAS.w + 0.5))
+	local key = ("%d:%dx%d:%d"):format(cache.imgId, cols, rows, areaIdx)
+	if Magic.mapKey == key then return end
+	Magic.mapKey = key
+	Magic.cols, Magic.rows = cols, rows
+	local tc = {}
+	local maxX, maxY = img.w - 1, img.h - 1
+	for gy = 0, rows - 1 do
+		local row = {}
+		tc[gy] = row
+		local py = math.clamp(math.floor(fy * img.h + (gy + 0.5) * fh * img.h / rows), 0, maxY)
+		for gx = 0, cols - 1 do
+			local px = math.clamp(math.floor(fx * img.w + (gx + 0.5) * fw * img.w / cols), 0, maxX)
+			local r, g, b, a = img.get(px, py)
+			a = a or 255
+			if a < 255 then
+				local w = 255 - a
+				r = (r * a + 255 * w) / 255
+				g = (g * a + 255 * w) / 255
+				b = (b * a + 255 * w) / 255
+			end
+			row[gx] = { r, g, b }
+		end
+		if gy % 8 == 0 then task.wait() end
+	end
+	local lum = {}
+	for gy = 0, rows - 1 do
+		lum[gy] = {}
+		for gx = 0, cols - 1 do
+			local c = tc[gy][gx]
+			lum[gy][gx] = 0.299 * c[1] + 0.587 * c[2] + 0.114 * c[3]
+		end
+	end
+	local edge = {}
+	local sum, cnt = 0, 0
+	for gy = 0, rows - 1 do
+		edge[gy] = {}
+		for gx = 0, cols - 1 do
+			local l0 = lum[gy][gx]
+			local dx = (gx + 1 < cols) and math.abs(l0 - lum[gy][gx + 1]) or 0
+			local dy = (gy + 1 < rows) and math.abs(l0 - lum[gy + 1][gx]) or 0
+			local s = dx + dy
+			edge[gy][gx] = s
+			sum = sum + s
+			cnt = cnt + 1
+		end
+	end
+	local th = math.clamp((sum / math.max(1, cnt)) * 0.9 + 12, 14, 60)
+	Magic.tc, Magic.edge, Magic.edgeTh = tc, edge, th
+	log(tr("خريطة الفرشاة جاهزة: ", "Brush map ready: ") .. cols .. "x" .. rows
+		.. tr(" | عتبة الحدود: ", " | edge threshold: ") .. math.floor(th))
+end
+
+local function magicPtOnCanvas()
+	local mx, my = Magic.px, Magic.py
+	if mx < ovX or my < ovY then return nil end
+	local ovH = ovW * CANVAS.h / CANVAS.w
+	if mx > ovX + ovW or my > ovY + ovH then return nil end
+	return (mx - ovX) / ovW * CANVAS.w, (my - ovY) / ovH * CANVAS.h
+end
+
+local function magicCellOf(x, y)
+	local gx = math.clamp(math.floor(x / CANVAS.w * Magic.cols), 0, Magic.cols - 1)
+	local gy = math.clamp(math.floor(y / CANVAS.h * Magic.rows), 0, Magic.rows - 1)
+	return gx, gy
+end
+
+local function magicCellCenter(gx, gy)
+	return ((gx + 0.5) / Magic.cols) * CANVAS.w, ((gy + 0.5) / Magic.rows) * CANVAS.h
+end
+
+local function magicColor(gx, gy)
+	return (Magic.tc and Magic.tc[gy] and Magic.tc[gy][gx]) or { 255, 255, 255 }
+end
+
+local function magicIsWhite(c)
+	return (c[1] + c[2] + c[3]) > 730
+end
+
+local function magicDist(a, b)
+	return math.abs(a[1] - b[1]) + math.abs(a[2] - b[2]) + math.abs(a[3] - b[3])
+end
+
+-- مغناطيس الخطوط: أقرب خلية حد ثم متابعة أقوى جار
+local function magicFollow(gx, gy)
+	local cols, rows = Magic.cols, Magic.rows
+	local radius = 3
+	local bx, by, bd = -1, -1, math.huge
+	for dy = -radius, radius do
+		for dx = -radius, radius do
+			local nx, ny = gx + dx, gy + dy
+			if nx >= 0 and nx < cols and ny >= 0 and ny < rows then
+				if Magic.edge[ny][nx] >= Magic.edgeTh then
+					local d = dx * dx + dy * dy
+					if d < bd then bd, bx, by = d, nx, ny end
+				end
+			end
+		end
+	end
+	if bx < 0 then return false end
+	Magic.visTok = Magic.visTok + 1
+	Magic.vis = {}
+	local function seenValid(cy, cx)
+		local r = Magic.vis[cy]
+		return r ~= nil and r[cx] ~= nil
+	end
+	local function visMark(cy, cx)
+		if not Magic.vis[cy] then Magic.vis[cy] = {} end
+		Magic.vis[cy][cx] = true
+	end
+	local pts = {}
+	local cxx, cyy = bx, by
+	visMark(cyy, cxx)
+	local px, py = magicCellCenter(cxx, cyy)
+	pts[#pts + 1] = { px, py }
+	local col = magicColor(cxx, cyy)
+	local steps = 0
+	while steps < 8 do
+		local bestX, bestY, bestS = -1, -1, 0
+		for dy = -1, 1 do
+			for dx = -1, 1 do
+				if not (dx == 0 and dy == 0) then
+					local nx, ny = cxx + dx, cyy + dy
+					if nx >= 0 and nx < cols and ny >= 0 and ny < rows then
+						if not seenValid(ny, nx) and Magic.edge[ny][nx] >= Magic.edgeTh then
+							if Magic.edge[ny][nx] > bestS then bestS, bestX, bestY = Magic.edge[ny][nx], nx, ny end
+						end
+					end
+				end
+			end
+		end
+		if bestX < 0 then break end
+		cxx, cyy = bestX, bestY
+		visMark(cyy, cxx)
+		px, py = magicCellCenter(cxx, cyy)
+		pts[#pts + 1] = { px, py }
+		steps = steps + 1
+	end
+	if #pts < 2 then return false end
+	local lumC = 0.299 * col[1] + 0.587 * col[2] + 0.114 * col[3]
+	if magicIsWhite(col) or lumC > 170 then col = { 45, 45, 50 } end
+	magicSend(pts, col, math.max(1.5, CANVAS.w / cols * 0.4))
+	return true
+end
+
+-- تعبئة المنطقة المتشابهة (ضغطة سريعة في وضع الألوان)
+local function magicFlood(gx, gy)
+	local base = magicColor(gx, gy)
+	local cols, rows = Magic.cols, Magic.rows
+	local tol = 18
+	local vis = {}
+	local queue = { { gx, gy } }
+	vis[gy] = { [gx] = true }
+	local seen = {}
+	local count = 0
+	local hi = 1
+	while hi <= #queue and count < 2600 do
+		local cur = queue[hi]
+		hi = hi + 1
+		local cx, cy = cur[1], cur[2]
+		local cell = magicColor(cx, cy)
+		if magicDist(cell, base) <= tol then
+			seen[cy] = seen[cy] or {}
+			seen[cy][cx] = true
+			count = count + 1
+			for _, d in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
+				local nx, ny = cx + d[1], cy + d[2]
+				if nx >= 0 and nx < cols and ny >= 0 and ny < rows then
+					if not vis[ny] then vis[ny] = {} end
+					if not vis[ny][nx] then
+						vis[ny][nx] = true
+						queue[#queue + 1] = { nx, ny }
+					end
+				end
+			end
+		end
+	end
+	local sent = 0
+	local cellW = CANVAS.w / cols
+	for gy2 = 0, rows - 1 do
+		local rowSeen = seen[gy2]
+		if rowSeen then
+			local gx2 = 0
+			while gx2 < cols do
+				if rowSeen[gx2] then
+					local sr, sg, sb, n = 0, 0, 0, 0
+					local pts = {}
+					while gx2 < cols and rowSeen[gx2] do
+						local c = magicColor(gx2, gy2)
+						sr = sr + c[1]
+						sg = sg + c[2]
+						sb = sb + c[3]
+						n = n + 1
+						local px2, py2 = magicCellCenter(gx2, gy2)
+						pts[#pts + 1] = { px2, py2 }
+						gx2 = gx2 + 1
+						if #pts >= 26 then break end
+					end
+					if n > 0 then
+						magicSend(pts, { sr / n, sg / n, sb / n }, cellW * 1.25)
+						sent = sent + 1
+						if sent >= 70 then return count end
+					end
+				else
+					gx2 = gx2 + 1
+				end
+			end
+		end
+	end
+	return count
+end
+
+-- ---- الإدخال + محرك الرسم ----
+local function pointerOverPanel(x, y)
+	local p = main.AbsolutePosition
+	local s = main.AbsoluteSize
+	return x >= p.X and x <= p.X + s.X and y >= p.Y and y <= p.Y + s.Y
+end
+
+track(UIS.InputBegan:Connect(function(i)
+	if Magic.on == 0 then return end
+	if not isPress(i) then return end
+	if not (A.img and Tpl.got) then return end
+	if not locked then return end
+	if pointerOverPanel(i.Position.X, i.Position.Y) then return end
+	Magic.down = true
+	Magic.buf = {}
+	Magic.lastCol = nil
+	Magic.vis = {}
+	Magic.visTok = Magic.visTok + 1
+	Magic.px, Magic.py = i.Position.X, i.Position.Y
+end))
+
+track(UIS.InputChanged:Connect(function(i)
+	if (i.UserInputType == Enum.UserInputType.MouseMovement and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1))
+		or i.UserInputType == Enum.UserInputType.Touch then
+		Magic.px, Magic.py = i.Position.X, i.Position.Y
+	end
+end))
+
+track(UIS.InputEnded:Connect(function(i)
+	if not Magic.down then return end
+	if not isPress(i) then return end
+	Magic.down = false
+	if Magic.on == 2 and #Magic.buf <= 2 then
+		local bx, by = magicPtOnCanvas()
+		if bx then
+			local gx, gy = magicCellOf(bx, by)
+			spawnSafe(function()
+				local n = magicFlood(gx, gy)
+				if n > 0 then log(tr("تعبئة المنطقة: ", "Area filled: ") .. n .. tr(" خلية", " cells")) end
+			end)
+		end
+	end
+	if #Magic.buf > 0 and Magic.lastCol then
+		magicSend(Magic.buf, Magic.lastCol, math.max(1.5, CANVAS.w / Magic.cols * 1.25))
+	end
+	Magic.buf = {}
+end))
+
+track(RS.RenderStepped:Connect(function()
+	if Magic.on == 0 or not Magic.down then return end
+	if not (A.img and Tpl.got) then return end
+	local bx, by = magicPtOnCanvas()
+	if not bx then return end
+	buildMagicMaps()
+	if not (Magic.tc and Magic.edge) then return end
+	local gx, gy = magicCellOf(bx, by)
+	local cellW = CANVAS.w / Magic.cols
+
+	if Magic.on == 1 then
+		local now = os.clock()
+		if now - Magic.lastSend < 0.09 then return end
+		local near = Magic.edge[gy][gx] >= Magic.edgeTh * 0.9
+		if not near then
+			for dy = -3, 3 do
+				for dx = -3, 3 do
+					local nx2, ny2 = gx + dx, gy + dy
+					if nx2 >= 0 and nx2 < Magic.cols and ny2 >= 0 and ny2 < Magic.rows then
+						if Magic.edge[ny2][nx2] >= Magic.edgeTh then near = true break end
+					end
+				end
+				if near then break end
+			end
+		end
+		if near then
+			if magicFollow(gx, gy) then Magic.lastSend = now end
+		end
+	else
+		local c = magicColor(gx, gy)
+		if magicIsWhite(c) then
+			if #Magic.buf > 0 and Magic.lastCol then
+				magicSend(Magic.buf, Magic.lastCol, cellW * 1.25)
+				Magic.buf = {}
+			end
+			return
+		end
+		local lp = Magic.buf[#Magic.buf]
+		local far = true
+		if lp then far = math.abs(lp[1] - bx) + math.abs(lp[2] - by) > cellW * 0.6 end
+		if far then
+			if Magic.lastCol and magicDist(Magic.lastCol, c) > 70 and #Magic.buf > 2 then
+				magicSend(Magic.buf, Magic.lastCol, cellW * 1.25)
+				Magic.buf = {}
+			end
+			Magic.buf[#Magic.buf + 1] = { bx, by }
+			Magic.lastCol = { c[1], c[2], c[3] }
+			if #Magic.buf >= 22 then
+				magicSend(Magic.buf, { c[1], c[2], c[3] }, cellW * 1.25)
+				Magic.buf = {}
+			end
+		end
+	end
+end))
+
+-- ---- زرا الفرشاة ----
+local linesBtn, colorsBtn
+local function paintMagicBtns()
+	if linesBtn then
+		linesBtn.BackgroundColor3 = (Magic.on == 1) and Color3.fromRGB(46, 140, 100) or Color3.fromRGB(46, 50, 64)
+	end
+	if colorsBtn then
+		colorsBtn.BackgroundColor3 = (Magic.on == 2) and Color3.fromRGB(46, 140, 100) or Color3.fromRGB(46, 50, 64)
+	end
+end
+setMagicMode = function(m)
+	if Magic.on == m then Magic.on = 0 else Magic.on = m end
+	Magic.buf = {}
+	Magic.lastCol = nil
+	paintMagicBtns()
+	if Magic.on == 0 then
+		log(tr("الفرشاة السحرية: OFF", "Magic brush: OFF"))
+	elseif Magic.on == 1 then
+		log(tr("الخطوط ON: انقر/مرّر الفرشاة على أي خط", "LINES ON: tap/drag the brush over any line"))
+	else
+		log(tr("الألوان ON: مرّر الفرشاة — أو اضغط ضغطة للتعبئة", "COLORS ON: drag to paint — or tap once to fill the area"))
+	end
+	repaintAll()
+end
+
+local r9 = makeRow({ 1, 1 }, 32)
+linesBtn = r9.btn(function()
+	local st = (Magic.on == 1) and tr("ON ✓", "ON ✓") or tr("OFF", "OFF")
+	return tr("✏️ الخطوط: ", "✏️ LINES: ") .. st
+end, function()
+	if not (A.img and Tpl.got) then
+		log(tr("ارسم خطاً يدوياً واحداً أولاً!", "Draw ONE manual stroke first!"))
+		return
+	end
+	setMagicMode(1)
+end, Color3.fromRGB(46, 50, 64))
+colorsBtn = r9.btn(function()
+	local st = (Magic.on == 2) and tr("ON ✓", "ON ✓") or tr("OFF", "OFF")
+	return tr("🎨 الألوان: ", "🎨 COLORS: ") .. st
+end, function()
+	if not (A.img and Tpl.got) then
+		log(tr("ارسم خطاً يدوياً واحداً أولاً!", "Draw ONE manual stroke first!"))
+		return
+	end
+	setMagicMode(2)
+end, Color3.fromRGB(46, 50, 64))
+paintMagicBtns()
+
 -- بدء
 applyOverlay()
 applyView()
 refreshStep()
 repaintAll()
 
-print(("[DMP] Draw Helper v%s ready | local only (no game remotes/modules touched) | file-mode=%s | editable=%s"):format(
-	VERSION, tostring(writefile ~= nil and gca ~= nil), tostring(type(buffer) == "table")))
+if not draftEvent or not codecTbl or type(codecTbl.Pack) ~= "function" then
+	log(tr("⚠ الفرشاة السحرية: لوحة الرسم الحية غير متاحة هنا (DraftDrawing/DrawingCodec) — اعمل AUTO-FIT داخل الجولة.",
+		"⚠ Magic brush: live drawing board not available here (DraftDrawing/DrawingCodec) — AUTO-FIT inside a round."))
+end
+if codecTbl and not packHooked then
+	log(tr("⚠ هذا المنفّذ منع تعلّم التنسيق تلقائياً — ستحتاج منفّذاً يدعم hook (مثل Delta) للفرشاة.",
+		"⚠ This executor blocked format learning — you need a hook-capable executor (like Delta)."))
+end
+
+print(("[DMP] Draw Helper + Magic Brush v%s ready | file-mode=%s | editable=%s | draft=%s codec=%s hooked=%s"):format(
+	VERSION, tostring(writefile ~= nil and gca ~= nil), tostring(type(buffer) == "table"),
+	tostring(draftEvent ~= nil), tostring(codecTbl ~= nil), tostring(packHooked)))
